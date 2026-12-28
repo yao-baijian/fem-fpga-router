@@ -86,12 +86,12 @@ v_s   = np.array([d[10] for d in DATA])
 N = len(DATA)
 y = np.arange(N)[::-1]
 
-# Balanced golden-ratio canvas (13.4 x 8.5 in) with shared Swiss column grid (1.18 : 0.82)
-fig = plt.figure(figsize=(13.4, 8.5), dpi=300)
+# Balanced canvas (13.4 x 9.2 in) with taller top row so 19-row bars have substantial visual weight
+fig = plt.figure(figsize=(13.4, 9.2), dpi=300)
 fig.patch.set_facecolor("white")
 
-gs = GridSpec(2, 2, figure=fig, height_ratios=[1.42, 0.94], width_ratios=[1.18, 0.82],
-              hspace=0.36, wspace=0.17)
+gs = GridSpec(2, 2, figure=fig, height_ratios=[1.65, 0.88], width_ratios=[1.18, 0.82],
+              hspace=0.33, wspace=0.17)
 
 ax_a = fig.add_subplot(gs[0, 0])
 ax_b = fig.add_subplot(gs[0, 1])
@@ -118,12 +118,12 @@ sp_cufr = c_s / g_s
 
 CAP_A = 11.8
 draw_row_stripes(ax_a)
-h = 0.205
-ax_a.barh(y + h, np.minimum(sp_viv,  CAP_A), height=h, color=C_VIV,  edgecolor="white", linewidth=0.55,
+h = 0.27
+ax_a.barh(y + h, np.minimum(sp_viv,  CAP_A), height=h, color=C_VIV,  edgecolor="white", linewidth=0.5,
           zorder=3, label=f"vs. Vivado 2023.2  (GM {gmean(sp_viv):.2f}×)")
-ax_a.barh(y,     np.minimum(sp_rw,   CAP_A), height=h, color=C_RW,   edgecolor="white", linewidth=0.55,
+ax_a.barh(y,     np.minimum(sp_rw,   CAP_A), height=h, color=C_RW,   edgecolor="white", linewidth=0.5,
           zorder=3, label=f"vs. RWRoute 1t  (GM {gmean(sp_rw):.2f}×)")
-ax_a.barh(y - h, np.minimum(sp_cufr, CAP_A), height=h, color=C_CUFR, edgecolor="white", linewidth=0.55,
+ax_a.barh(y - h, np.minimum(sp_cufr, CAP_A), height=h, color=C_CUFR, edgecolor="white", linewidth=0.5,
           zorder=3, label=f"vs. CUFR 8t  (GM {gmean(sp_cufr):.2f}×)")
 
 sv_idx = names.index("stereovision2")
@@ -148,47 +148,48 @@ ax_a.grid(axis="x", linestyle="-", color=C_GRID, linewidth=0.55, zorder=1)
 ax_a.legend(loc="lower left", bbox_to_anchor=(-0.015, 1.005), ncol=3, frameon=False,
             fontsize=7.5, handlelength=1.1, handletextpad=0.38, columnspacing=1.0)
 add_panel_header(ax_a, "a", "Per-Circuit End-to-End Speedup (19 Real UltraScale+ xczu7ev Circuits)",
-                 y_title=1.088, x_letter=-0.205)
+                 y_title=1.078, x_letter=-0.205)
 
-# ------------------------------------------------------------------ Panel b: Diverging Lollipop Timing ΔWNS
+# ------------------------------------------------------------------ Panel b: Diverging Bars Timing ΔWNS (matching Panel a weight!)
 dw_rw   = g_wns - r_wns
 dw_cufr = g_wns - c_wns
 LO, HI = -4.8, 3.0
 
 draw_row_stripes(ax_b)
-ax_b.axvline(0.0, color="#334155", linestyle="-", linewidth=0.85, zorder=2)
+ax_b.axvline(0.0, color="#334155", linestyle="-", linewidth=0.85, zorder=4)
 
-off_y = 0.165
+h2 = 0.36
 rw_clip   = np.clip(dw_rw,   LO, HI)
 cufr_clip = np.clip(dw_cufr, LO, HI)
 
-ax_b.hlines(y + off_y, 0.0, rw_clip,   color=C_RW,   linewidth=1.75, zorder=3)
-ax_b.hlines(y - off_y, 0.0, cufr_clip, color=C_CUFR, linewidth=1.75, zorder=3)
-ax_b.scatter(rw_clip,   y + off_y, color=C_RW,   s=22, edgecolor="white", linewidth=0.5, zorder=4,
-             label="vs. RWRoute (15W/1T/3L, +1.04 ns)")
-ax_b.scatter(cufr_clip, y - off_y, color=C_CUFR, s=22, edgecolor="white", linewidth=0.5, zorder=4,
-             label="vs. CUFR 8t (11W/1T/7L, +0.09 ns)")
+ax_b.barh(y + h2/2, rw_clip,   height=h2, color=C_RW,   edgecolor="white", linewidth=0.5, zorder=3,
+          label="vs. RWRoute (15W/1T/3L, +1.04 ns)")
+ax_b.barh(y - h2/2, cufr_clip, height=h2, color=C_CUFR, edgecolor="white", linewidth=0.5, zorder=3,
+          label="vs. CUFR 8t (11W/1T/7L, +0.09 ns)")
 
 for i in range(N):
     yi = y[i]
     if dw_rw[i] > HI:
-        ax_b.text(HI + 0.18, yi + off_y, f"+{dw_rw[i]:.2f} ns →", va="center", ha="left",
-                  fontsize=7.1, fontweight="bold", color="#2B5E5F", zorder=5)
+        ax_b.plot([HI - 0.22, HI - 0.08], [yi + h2/2 - 0.15, yi + h2/2 + 0.15], color="white", lw=1.9, zorder=5)
+        ax_b.plot([HI - 0.38, HI - 0.24], [yi + h2/2 - 0.15, yi + h2/2 + 0.15], color="white", lw=1.9, zorder=5)
+        ax_b.text(HI + 0.12, yi + h2/2, f"+{dw_rw[i]:.2f} ns", va="center", ha="left",
+                  fontsize=7.2, fontweight="bold", color="#2B5E5F", zorder=5)
     elif dw_rw[i] >= 1.05:
-        ax_b.text(dw_rw[i] + 0.16, yi + off_y, f"+{dw_rw[i]:.2f}", va="center", ha="left",
+        ax_b.text(dw_rw[i] + 0.12, yi + h2/2, f"+{dw_rw[i]:.2f}", va="center", ha="left",
                   fontsize=6.9, color="#2B5E5F", fontweight="medium", zorder=5)
 
     if dw_cufr[i] < LO:
-        ax_b.text(LO + 0.34, yi - off_y, f"← {dw_cufr[i]:.2f} ns", va="center", ha="left",
-                  fontsize=7.0, fontweight="bold", color="#8F5B23",
-                  bbox=dict(boxstyle="square,pad=0.08", fc="white", ec="none", alpha=0.92), zorder=5)
+        ax_b.plot([LO + 0.18, LO + 0.06], [yi - h2/2 - 0.15, yi - h2/2 + 0.15], color="white", lw=1.9, zorder=5)
+        ax_b.plot([LO + 0.34, LO + 0.22], [yi - h2/2 - 0.15, yi - h2/2 + 0.15], color="white", lw=1.9, zorder=5)
+        ax_b.text(LO + 0.52, yi - h2 * 0.56, f"{dw_cufr[i]:.2f} ns", va="center", ha="left",
+                  fontsize=7.0, fontweight="bold", color="white", zorder=5)
     elif dw_cufr[i] >= 0.90:
-        ax_b.text(dw_cufr[i] + 0.16, yi - off_y, f"+{dw_cufr[i]:.2f}", va="center", ha="left",
+        ax_b.text(dw_cufr[i] + 0.12, yi - h2/2, f"+{dw_cufr[i]:.2f}", va="center", ha="left",
                   fontsize=6.9, color="#8F5B23", fontweight="medium", zorder=5)
 
-ax_b.text(HI + 1.72, -0.35, "Faster timing →", ha="right", va="bottom",
+ax_b.text(HI + 1.65, -0.35, "Faster timing →", ha="right", va="bottom",
           fontsize=7.2, style="italic", color="#475569")
-ax_b.set_xlim(LO - 0.35, HI + 1.82)
+ax_b.set_xlim(LO - 0.35, HI + 1.75)
 ax_b.set_ylim(-0.65, N - 0.35)
 ax_b.set_xticks([-4, -2, 0, 2, 4])
 ax_b.set_yticks(y)
@@ -196,9 +197,9 @@ ax_b.set_yticklabels([])
 ax_b.set_xlabel(r"Vivado 2023.2 $\Delta\mathrm{WNS}$ (ns)")
 ax_b.grid(axis="x", linestyle="-", color=C_GRID, linewidth=0.55, zorder=1)
 ax_b.legend(loc="lower left", bbox_to_anchor=(-0.03, 1.005), ncol=2, frameon=False,
-            fontsize=7.0, handlelength=0.8, handletextpad=0.3, columnspacing=0.6)
+            fontsize=7.0, handlelength=1.05, handletextpad=0.35, columnspacing=0.65)
 add_panel_header(ax_b, "b", "Vivado 2023.2 Timing Advantage (0 Signal Errors)",
-                 y_title=1.088, x_letter=-0.095)
+                 y_title=1.078, x_letter=-0.095)
 
 # ------------------------------------------------------------------ Panel c: Log-Log Runtime Scaling
 order = np.argsort(conns)
@@ -243,7 +244,7 @@ ax_c.set_yscale("log")
 ax_c.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{int(v)}k" if v >= 1 else f"{v:g}k"))
 ax_c.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{int(v)} s" if v >= 1 else f"{v:g} s"))
 ax_c.set_xlim(3.5, 2400)
-ax_c.set_ylim(0.85, 2200)
+ax_c.set_ylim(0.85, 3200)
 ax_c.set_xlabel("Routed Connections (k, log scale)")
 ax_c.set_ylabel("Solve Time (s, log scale)")
 ax_c.grid(True, which="major", linestyle="-", color=C_GRID, linewidth=0.55, zorder=0)
@@ -252,27 +253,27 @@ ax_c.legend(loc="upper left", frameon=False, fontsize=7.6, handletextpad=0.45, b
 add_panel_header(ax_c, "c", "Runtime Scaling vs. Circuit Size (Power-Law Fit)",
                  y_title=1.105, x_letter=-0.205)
 
-# ------------------------------------------------------------------ Panel d: Slim Paired GeoMean Bars (Zero Overlap!)
+# ------------------------------------------------------------------ Panel d: Slim Paired GeoMean Bars (harmonized width!)
 gm_all = [gmean(sp_viv), gmean(sp_rw), gmean(sp_cufr)]
 gm_big = [gmean(sp_viv[:6]), gmean(sp_rw[:6]), gmean(sp_cufr[:6])]
 
 x_pos = np.arange(3)
-w = 0.24
+w = 0.135
 gap = 0.035
 b1 = ax_d.bar(x_pos - (w + gap)/2, gm_all, width=w, color=[C_VIV_L, C_RW_L, C_CUFR_L],
-              edgecolor="white", linewidth=0.9, zorder=3)
+              edgecolor="white", linewidth=0.8, zorder=3)
 b2 = ax_d.bar(x_pos + (w + gap)/2, gm_big, width=w, color=[C_VIV,   C_RW,   C_CUFR],
-              edgecolor="white", linewidth=0.9, zorder=3)
+              edgecolor="white", linewidth=0.8, zorder=3)
 
 for bar, val in zip(b1, gm_all):
-    ax_d.text(bar.get_x() + bar.get_width()/2, val + 0.14, f"{val:.2f}×",
-              ha="center", va="bottom", fontsize=7.9, color="#475569", fontweight="medium")
+    ax_d.text(bar.get_x() + bar.get_width()/2 - 0.02, val + 0.15, f"{val:.2f}×",
+              ha="center", va="bottom", fontsize=7.6, color="#475569", fontweight="medium")
 for bar, val in zip(b2, gm_big):
-    ax_d.text(bar.get_x() + bar.get_width()/2, val + 0.14, f"{val:.2f}×",
-              ha="center", va="bottom", fontsize=8.4, color="#0F172A", fontweight="bold")
+    ax_d.text(bar.get_x() + bar.get_width()/2 + 0.02, val + 0.15, f"{val:.2f}×",
+              ha="center", va="bottom", fontsize=8.0, color="#0F172A", fontweight="bold")
 
 ax_d.axhline(1.0, color="#64748B", linestyle="--", linewidth=0.75, alpha=0.8, zorder=2)
-ax_d.set_xlim(-0.52, 2.52)
+ax_d.set_xlim(-0.56, 2.56)
 ax_d.set_xticks(x_pos)
 ax_d.set_xticklabels(["vs. Vivado 2023.2\n(Commercial)", "vs. RWRoute\n(1t Open-Source)", "vs. CUFR HUS\n(8t Parallel)"], fontsize=7.9)
 ax_d.set_ylabel("Geometric-Mean Speedup (×)")
