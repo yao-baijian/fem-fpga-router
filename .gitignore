@@ -1,0 +1,26 @@
+# Build outputs & binaries
+build/
+*.class
+*.o
+*.so
+gpu_femroute
+gpu_femroute_*
+!cuda/*.cu
+
+# Large EDA artifacts & experiment outputs (always keep on non-system experiment disk)
+*.dcp
+*.bin
+*.edf
+*.xdef
+*.rpt
+*.log
+*.jou
+*.str
+*.pb
+.Xil/
+runs/
+designs/
+gpu_export/
+__pycache__/
+*.pyc
+.DS_Store
