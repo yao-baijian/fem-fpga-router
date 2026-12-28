@@ -37,12 +37,15 @@ import com.xilinx.rapidwright.design.Design;
 import com.xilinx.rapidwright.device.Device;
 import com.xilinx.rapidwright.device.IntentCode;
 import com.xilinx.rapidwright.device.Node;
+import com.xilinx.rapidwright.device.Series;
 import com.xilinx.rapidwright.device.Tile;
+import com.xilinx.rapidwright.device.TileTypeEnum;
 import com.xilinx.rapidwright.timing.TimingEdge;
 import com.xilinx.rapidwright.timing.TimingGraph;
 import com.xilinx.rapidwright.timing.TimingVertex;
 import com.xilinx.rapidwright.timing.delayestimator.DelayEstimatorBase;
 import com.xilinx.rapidwright.timing.delayestimator.InterconnectInfo;
+import com.xilinx.rapidwright.util.Utils;
 import com.xilinx.rapidwright.util.RuntimeTracker;
 
 public class FEMBridge extends RWRoute {
@@ -68,33 +71,35 @@ public class FEMBridge extends RWRoute {
 
     static byte encodeType(RouteNodeType t) {
         switch (t) {
-            case NON_LOCAL:
-            case NON_LOCAL_LEADING_TO_NORTHBOUND_LAGUNA:
-            case NON_LOCAL_LEADING_TO_SOUTHBOUND_LAGUNA:
-            case SUPER_LONG_LINE:
-                return 0;
-            case LOCAL_BOTH:
-                return 1;
-            case LOCAL_EAST:
-            case LOCAL_EAST_LEADING_TO_NORTHBOUND_LAGUNA:
-            case LOCAL_EAST_LEADING_TO_SOUTHBOUND_LAGUNA:
-                return 2;
-            case LOCAL_WEST:
-            case LOCAL_WEST_LEADING_TO_NORTHBOUND_LAGUNA:
-            case LOCAL_WEST_LEADING_TO_SOUTHBOUND_LAGUNA:
-                return 3;
-            case LOCAL_RESERVED:
-                return 4;
-            case EXCLUSIVE_SINK_EAST:
-                return 5;
-            case EXCLUSIVE_SINK_WEST:
-                return 6;
-            case EXCLUSIVE_SINK_BOTH:
-                return 7;
-            case EXCLUSIVE_SINK_NON_LOCAL:
-                return 8;
-            default:
-                return 0;
+            case NON_LOCAL: return 0;
+            case LOCAL_BOTH: return 1;
+            case LOCAL_EAST: return 2;
+            case LOCAL_WEST: return 3;
+            case LOCAL_RESERVED: return 4;
+            case EXCLUSIVE_SINK_EAST: return 5;
+            case EXCLUSIVE_SINK_WEST: return 6;
+            case EXCLUSIVE_SINK_BOTH: return 7;
+            case EXCLUSIVE_SINK_NON_LOCAL: return 8;
+            case SUPER_LONG_LINE: return 9;
+            case NON_LOCAL_LEADING_TO_NORTHBOUND_LAGUNA: return 10;
+            case NON_LOCAL_LEADING_TO_SOUTHBOUND_LAGUNA: return 11;
+            case LOCAL_EAST_LEADING_TO_NORTHBOUND_LAGUNA: return 12;
+            case LOCAL_EAST_LEADING_TO_SOUTHBOUND_LAGUNA: return 13;
+            case LOCAL_WEST_LEADING_TO_NORTHBOUND_LAGUNA: return 14;
+            case LOCAL_WEST_LEADING_TO_SOUTHBOUND_LAGUNA: return 15;
+            default: return 0;
+        }
+    }
+
+    static int encodeVersalIntentTag(IntentCode ic) {
+        switch (ic) {
+            case NODE_INODE: return 1;
+            case NODE_CLE_BNODE:
+            case NODE_INTF_BNODE:
+            case NODE_CLE_CNODE:
+            case NODE_INTF_CNODE: return 2;
+            case NODE_SLL_INPUT: return 3;
+            default: return 0;
         }
     }
 
@@ -179,9 +184,11 @@ public class FEMBridge extends RWRoute {
             if (snk.getType().isAnyExclusiveSink()) exclOwner.put(snk, nid);
         }
 
+        boolean isVersalExport = routingGraph.isVersal;
         while (!q.isEmpty()) {
             RouteNode u = q.poll();
             if (u.getType().isAnyExclusiveSink() && u.getIntentCode() != IntentCode.NODE_PINBOUNCE) continue;
+            if (isVersalExport && u.getIntentCode() == IntentCode.NODE_SLL_INPUT) continue;
             for (RouteNode v : u.getChildren(routingGraph)) {
                 if (!useUTurn && v.getType() == RouteNodeType.NON_LOCAL && v.getDelay() > 10000) continue;
                 int vx = v.getEndTileXCoordinate();
@@ -205,6 +212,7 @@ public class FEMBridge extends RWRoute {
             RouteNode u = nodes.get(i);
             rowPtr[i] = (int) totalE;
             if (u.getType().isAnyExclusiveSink() && u.getIntentCode() != IntentCode.NODE_PINBOUNCE) continue;
+            if (isVersalExport && u.getIntentCode() == IntentCode.NODE_SLL_INPUT) continue;
             for (RouteNode v : u.getChildren(routingGraph)) {
                 if (!useUTurn && v.getType() == RouteNodeType.NON_LOCAL && v.getDelay() > 10000) continue;
                 if (nodeToId.containsKey(v)) totalE++;
@@ -217,6 +225,7 @@ public class FEMBridge extends RWRoute {
         for (int i = 0; i < N; i++) {
             RouteNode u = nodes.get(i);
             if (u.getType().isAnyExclusiveSink() && u.getIntentCode() != IntentCode.NODE_PINBOUNCE) continue;
+            if (isVersalExport && u.getIntentCode() == IntentCode.NODE_SLL_INPUT) continue;
             for (RouteNode v : u.getChildren(routingGraph)) {
                 if (!useUTurn && v.getType() == RouteNodeType.NON_LOCAL && v.getDelay() > 10000) continue;
                 Integer vid = nodeToId.get(v);
@@ -302,12 +311,23 @@ public class FEMBridge extends RWRoute {
         }
         int CTE = connTEFlat.size();
 
-        // Write graph.bin
+        // Write graph.bin in unified multi-architecture FEM2 format (UltraScale, UltraScale+ 1/Multi-SLR, Versal)
+        boolean isVersal = routingGraph.isVersal;
+        boolean isMultiSLR = (design.getDevice().getNumOfSLRs() > 1) && (routingGraph.nextLagunaColumn != null);
+        boolean isUltraScale = (design.getSeries() == Series.UltraScale);
+        int archFlags = (isVersal ? 1 : 0) | (isMultiSLR ? 2 : 0) | (config.isTimingDriven() ? 4 : 0) | (isUltraScale ? 8 : 0);
+        int maxColX = (isMultiSLR && routingGraph.nextLagunaColumn != null) ? routingGraph.nextLagunaColumn.length : 0;
+        int sllLength = RouteNodeGraph.SUPER_LONG_LINE_LENGTH_IN_TILES;
+        int crossSlrCount = 0;
+        for (Connection c : conns) if (c.isCrossSLR()) crossSlrCount++;
+        System.out.printf("EXPORT arch=%s SLRs=%d isVersal=%b isMultiSLR=%b td=%b crossSLRConns=%d%n",
+                design.getPartName(), design.getDevice().getNumOfSLRs(), isVersal, isMultiSLR, config.isTimingDriven(), crossSlrCount);
+
         File dir = new File(exportDir);
         dir.mkdirs();
         File graphFile = new File(dir, "graph.bin");
         try (BufferedOutputStream out = new BufferedOutputStream(new FileOutputStream(graphFile), 1 << 20)) {
-            writeIntLE(out, 0x46454D31); // magic "FEM1"
+            writeIntLE(out, 0x46454D32); // magic "FEM2"
             writeIntLE(out, N);
             writeIntLE(out, E);
             writeIntLE(out, C);
@@ -319,6 +339,14 @@ public class FEMBridge extends RWRoute {
             writeFloatLE(out, timingReqPs);
             writeIntLE(out, superSrcId);
             writeIntLE(out, superSnkId);
+            // Multi-architecture header extension
+            writeIntLE(out, archFlags);
+            writeIntLE(out, maxColX);
+            writeIntLE(out, sllLength);
+            if (maxColX > 0) {
+                for (int x = 0; x < maxColX; x++) writeIntLE(out, routingGraph.nextLagunaColumn[x]);
+                for (int x = 0; x < maxColX; x++) writeIntLE(out, routingGraph.prevLagunaColumn[x]);
+            }
 
             for (int i = 0; i <= N; i++) writeIntLE(out, rowPtr[i]);
             for (int i = 0; i < E; i++) writeIntLE(out, colIdx[i]);
@@ -334,8 +362,12 @@ public class FEMBridge extends RWRoute {
             for (int i = 0; i < N; i++) {
                 RouteNode rn = nodes.get(i);
                 int fl = 0;
-                if (DelayEstimatorBase.isLong(rn)) fl |= 1;
+                if (config.isTimingDriven() && DelayEstimatorBase.isLong(rn)) fl |= 1;
                 if (rn.getIntentCode() == IntentCode.NODE_PINBOUNCE) fl |= 2;
+                TileTypeEnum tte = rn.getTile().getTileTypeEnum();
+                if (Utils.isLaguna(tte)) fl |= 4;
+                if (tte == TileTypeEnum.INT) fl |= 8;
+                if (isVersal) fl |= (encodeVersalIntentTag(rn.getIntentCode()) << 4);
                 out.write(fl & 0xFF);
             }
             for (int i = 0; i < N; i++) {
@@ -374,6 +406,19 @@ public class FEMBridge extends RWRoute {
             for (int i = 0; i < C; i++) writeIntLE(out, connTEStart[i]);
             for (int i = 0; i < C; i++) writeIntLE(out, connTECount[i]);
             for (int i = 0; i < CTE; i++) writeIntLE(out, connTEFlat.get(i));
+
+            // FEM2 multi-architecture tail: per-node SLR & tile coords + per-connection SLR crossing direction
+            for (int i = 0; i < N; i++) {
+                int slr = isMultiSLR ? nodes.get(i).getSLRIndex(routingGraph) : 0;
+                out.write(slr & 0xFF);
+            }
+            for (int i = 0; i < N; i++) writeShortLE(out, (short) nodes.get(i).getTile().getTileXCoordinate());
+            for (int i = 0; i < N; i++) writeShortLE(out, (short) nodes.get(i).getTile().getTileYCoordinate());
+            for (int i = 0; i < C; i++) {
+                Connection c = conns.get(i);
+                int sf = !c.isCrossSLR() ? 0 : (c.isCrossSLRnorth() ? 1 : -1);
+                out.write(sf & 0xFF);
+            }
         }
 
         // Write node_map.bin (tileUniqueAddress, wireIndex per dense nodeId)

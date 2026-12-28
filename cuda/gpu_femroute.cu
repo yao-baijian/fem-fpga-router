@@ -92,6 +92,8 @@ struct Problem {
     int N, E, C, M, A, V, TE, CTE;
     float timingReqPs;
     int superSrcId, superSnkId;
+    int32_t archFlags = 0, maxColX = 0, sllLength = 60;
+    std::vector<int32_t> nextLagunaCol, prevLagunaCol;
 
     std::vector<int32_t> rowPtr, colIdx;
     std::vector<float> baseCost, delay;
@@ -99,6 +101,8 @@ struct Problem {
     std::vector<int32_t> tileAddr;
     std::vector<uint8_t> nodeType, nodeFlags;
     std::vector<int32_t> ownerNet;
+    std::vector<int8_t>  nodeSLR;
+    std::vector<int16_t> nodeTileX, nodeTileY;
 
     std::vector<float> netXCenter, netYCenter;
     std::vector<int32_t> netFanout, netDoubleHpwl;
@@ -106,6 +110,7 @@ struct Problem {
     std::vector<int32_t> connNet, connSrc, connSink, connAltStart, connAltCount;
     std::vector<int16_t> bbXMin, bbXMax, bbYMin, bbYMax;
     std::vector<int32_t> connAltSinks;
+    std::vector<int8_t>  connSLRFlags;
 
     std::vector<int32_t> teSrc, teDst, teConn;
     std::vector<float> teFixedDelay;
@@ -113,6 +118,10 @@ struct Problem {
 
     // Precomputed CSR of outgoing TimingEdges per vertex (for < 5ms exact topological STA)
     std::vector<int32_t> tvOutPtr, tvOutEdge;
+
+    bool isVersal() const { return (archFlags & 1) != 0; }
+    bool isMultiSLR() const { return (archFlags & 2) != 0; }
+    bool isTimingDriven() const { return (V > 0); }
 
     void load(const char* path) {
         FILE* f = fopen(path, "rb");
@@ -125,10 +134,23 @@ struct Problem {
         };
         int32_t magic;
         rd(&magic, 4, 1);
-        if (magic != 0x46454D31) { fprintf(stderr, "Bad magic 0x%x\n", magic); exit(1); }
+        if (magic != 0x46454D31 && magic != 0x46454D32) { fprintf(stderr, "Bad magic 0x%x\n", magic); exit(1); }
+        bool isV2 = (magic == 0x46454D32);
         rd(&N, 4, 1); rd(&E, 4, 1); rd(&C, 4, 1); rd(&M, 4, 1); rd(&A, 4, 1);
         rd(&V, 4, 1); rd(&TE, 4, 1); rd(&CTE, 4, 1);
         rd(&timingReqPs, 4, 1); rd(&superSrcId, 4, 1); rd(&superSnkId, 4, 1);
+        if (isV2) {
+            rd(&archFlags, 4, 1); rd(&maxColX, 4, 1); rd(&sllLength, 4, 1);
+            nextLagunaCol.resize(maxColX);
+            prevLagunaCol.resize(maxColX);
+            if (maxColX > 0) {
+                rd(nextLagunaCol.data(), 4, maxColX);
+                rd(prevLagunaCol.data(), 4, maxColX);
+            }
+        } else {
+            archFlags = (V > 0) ? 4 : 0;
+            maxColX = 0; sllLength = 60;
+        }
 
         rowPtr.resize(N + 1); colIdx.resize(E);
         baseCost.resize(N); delay.resize(N);
@@ -163,6 +185,19 @@ struct Problem {
         rd(teFixedDelay.data(), 4, TE); rd(teConn.data(), 4, TE);
         rd(connTEStart.data(), 4, C); rd(connTECount.data(), 4, C);
         rd(connTEList.data(), 4, CTE);
+
+        if (isV2) {
+            nodeSLR.resize(N); nodeTileX.resize(N); nodeTileY.resize(N); connSLRFlags.resize(C);
+            rd(nodeSLR.data(), 1, N);
+            rd(nodeTileX.data(), 2, N);
+            rd(nodeTileY.data(), 2, N);
+            rd(connSLRFlags.data(), 1, C);
+        } else {
+            nodeSLR.assign(N, 0);
+            nodeTileX = endX;
+            nodeTileY = endY;
+            connSLRFlags.assign(C, 0);
+        }
         fclose(f);
 
         // Build vertex outgoing CSR for fast topological STA
@@ -178,12 +213,16 @@ struct Problem {
 // ------------------------------------------------------------------ Device Pointers Bundle
 struct DevGraph {
     int N, E, C, M;
+    int32_t archFlags, maxColX, sllLength;
+    int32_t *nextLagunaCol, *prevLagunaCol;
     int32_t *rowPtr, *colIdx;
     float *baseCost, *delay;
     int16_t *endX, *endY, *begX, *begY, *length;
     int32_t *tileAddr;
     uint8_t *nodeType, *nodeFlags;
     int32_t *ownerNet;
+    int8_t  *nodeSLR;
+    int16_t *nodeTileX, *nodeTileY;
 
     float *netXCenter, *netYCenter;
     int32_t *netFanout, *netDoubleHpwl;
@@ -191,6 +230,7 @@ struct DevGraph {
     int32_t *connNet, *connSrc, *connSink, *connAltStart, *connAltCount;
     int16_t *bbXMin, *bbXMax, *bbYMin, *bbYMax;
     int32_t *connAltSinks;
+    int8_t  *connSLRFlags;
 
     // Dynamic mean-field & dual state
     float *sumQ;      // [N] sum_{i} q_{iv}
@@ -231,10 +271,23 @@ __device__ __forceinline__ bool is_target_dev(
     return false;
 }
 
-// Exact UltraScale+ isAccessible check matching RapidWright RouteNodeGraph.isAccessible()
+__host__ __device__ __forceinline__ bool is_local_type(uint8_t t) {
+    return (t >= 1 && t <= 4) || (t >= 12 && t <= 15);
+}
+__host__ __device__ __forceinline__ bool is_east_local_type(uint8_t t) {
+    return (t == 2) || (t == 12) || (t == 13);
+}
+__host__ __device__ __forceinline__ bool is_west_local_type(uint8_t t) {
+    return (t == 3) || (t == 14) || (t == 15);
+}
+
+// Exact multi-architecture isAccessible matching RapidWright RouteNodeGraph.isAccessible()
+// Supports UltraScale (VCU108), UltraScale+ 1-SLR (ZCU106) & Multi-SLR Laguna/SLL (Alveo U50/U280), and Versal (Alveo V80)!
 __device__ __forceinline__ bool is_accessible_dev(
-    const DevGraph& dg, int32_t child, int32_t netId,
-    int32_t sink, uint8_t sinkType, int32_t sinkTile, int16_t sinkBegX, int16_t sinkBegY,
+    const DevGraph& dg, int32_t child, uint8_t parentType, int32_t grandParentTile,
+    int32_t netId, int8_t connSLR, int8_t sinkSLR,
+    uint8_t sinkType, int32_t sinkTile, int16_t sinkTileX, int16_t sinkTileY,
+    int16_t sinkBegX, int16_t sinkBegY,
     int16_t xMin, int16_t xMax, int16_t yMin, int16_t yMax)
 {
     int16_t cx = dg.endX[child];
@@ -242,26 +295,106 @@ __device__ __forceinline__ bool is_accessible_dev(
     if (cx < xMin || cx > xMax || cy < yMin || cy > yMax) return false;
 
     uint8_t ct = dg.nodeType[child];
-    if (ct == 0) return true; // NON_LOCAL (UTurn already pre-filtered)
+    uint8_t cfl = dg.nodeFlags[child];
 
-    if (ct >= 5) {
-        // EXCLUSIVE_SINK_*: only accessible if PINBOUNCE owned by same net
-        return ((dg.nodeFlags[child] & 2) != 0) && (dg.ownerNet[child] == netId);
+    // Non-local types: 0=NON_LOCAL, 9=SUPER_LONG_LINE, 10=NL_NORTH_LAG, 11=NL_SOUTH_LAG
+    if (ct == 0 || ct == 9 || ct == 10 || ct == 11) {
+        if (ct == 0) {
+            if (is_local_type(parentType)) {
+                // LOCAL -> NON_LOCAL only valid entering Laguna for cross-SLR net not yet in sink SLR
+                if ((cfl & 4) == 0) return false;
+                if (connSLR == 0 || dg.nodeSLR[child] == sinkSLR) return false;
+            } else if (parentType == 9 && grandParentTile >= 0 && dg.tileAddr[child] == grandParentTile) {
+                // Bidirectional SLL U-turn guard (UBUMP -> RXD back to source tile)
+                return false;
+            }
+        }
+        return true;
     }
 
-    // LOCAL_* (1=BOTH, 2=EAST, 3=WEST, 4=RESERVED)
+    // Exclusive sinks (5..8): only accessible if PINBOUNCE owned by same net
+    if (ct >= 5 && ct <= 8) {
+        return ((cfl & 2) != 0) && (dg.ownerNet[child] == netId);
+    }
+
+    // Local types (1..4, 12..15):
+    // (b) Multi-SLR Laguna-servicing local node
+    if (connSLR != 0 && ct >= 12 && ct <= 15 && dg.nodeSLR[child] != sinkSLR) {
+        bool north = (ct == 12 || ct == 14);
+        bool south = (ct == 13 || ct == 15);
+        return (north && connSLR > 0) || (south && connSLR < 0);
+    }
+
+    // (c) Same side as sink
     if (sinkType == 5 || sinkType == 2) { // EXCL_EAST or LOCAL_EAST
-        if (ct == 3 || ct == 4) return false;
+        if (is_west_local_type(ct) || ct == 4) return false;
     } else if (sinkType == 6 || sinkType == 3) { // EXCL_WEST or LOCAL_WEST
-        if (ct == 2 || ct == 4) return false;
+        if (is_east_local_type(ct) || ct == 4) return false;
     } else if (sinkType == 7) { // EXCL_BOTH (CTRL)
-        return (dg.tileAddr[child] == sinkTile) && (ct == 1);
+        if ((dg.archFlags & 1) != 0) { // Versal CTRL sink rules
+            if (dg.tileAddr[child] == sinkTile) return (ct == 4); // LOCAL_RESERVED in sink CLE_BC_CORE/INTF
+            if ((cfl & 8) == 0) return false; // must be INT tile
+            return (dg.nodeTileY[child] == sinkTileY) && (abs((int)dg.nodeTileX[child] - (int)sinkTileX) <= 1);
+        } else {
+            return (dg.tileAddr[child] == sinkTile) && (ct == 1);
+        }
     } else if (sinkType == 8) { // EXCL_NON_LOCAL
         return false;
     }
 
+    // (d) Inside sink tile
     if (dg.tileAddr[child] == sinkTile) return true;
+
+    // Versal external local rules (RouteNodeGraph.java:1067-1104)
+    if ((dg.archFlags & 1) != 0) {
+        uint8_t vTag = (cfl >> 4) & 3;
+        if (vTag == 2) { // NODE_{CLE,INTF}_{B,C}NODE reaching into sink tile
+            return (dg.nodeTileY[child] == sinkTileY) && (cx == sinkTileX);
+        }
+        return false; // block external NODE_INODE (1) and non-target NODE_SLL_INPUT (3)
+    }
+
+    // (e) UltraScale / UltraScale+: same X, Y +/- 1
     return (cx == sinkBegX) && (abs((int)cy - (int)sinkBegY) <= 1);
+}
+
+// Multi-SLR Laguna-column A* lookahead matching RWRoute.java:2094-2162 (zero overhead when connSLR==0!)
+__host__ __device__ __forceinline__ void adjust_slr_delta(
+    int& dx, int& dy, int16_t cx, int16_t sinkBegX, int8_t childSLR, int8_t sinkSLR,
+    int16_t xMin, int16_t xMax, int32_t maxColX, int32_t sllLength,
+    const int32_t* nextLagunaCol, const int32_t* prevLagunaCol)
+{
+    int dSLR = abs((int)sinkSLR - (int)childSLR);
+    if (dSLR == 0 || maxColX <= 0) return;
+    if (dSLR == 1) {
+        int overY = dy - sllLength;
+        if (overY < 0) dy = sllLength - overY;
+    }
+    int cxi = (cx < 0) ? 0 : ((cx >= maxColX) ? (maxColX - 1) : (int)cx);
+    int nextCol = nextLagunaCol[cxi];
+    int prevCol = prevLagunaCol[cxi];
+    if (nextCol == prevCol) return;
+    constexpr int INF = 1000000000;
+    int dNext = INF, totNext = INF, dPrev = INF, totPrev = INF;
+    if (nextCol < INF && nextCol < xMax) {
+        dNext = abs(nextCol - (int)cx);
+        totNext = dNext + abs((int)sinkBegX - nextCol);
+    }
+    if (prevCol > -INF && prevCol > xMin) {
+        dPrev = abs(prevCol - (int)cx);
+        totPrev = dPrev + abs((int)sinkBegX - prevCol);
+    }
+    if (dNext == dPrev) {
+        int mn = (totNext < totPrev) ? totNext : totPrev;
+        if (mn < INF) dx = mn;
+    } else if (dNext < dPrev && totNext <= totPrev + 4) {
+        if (totNext < INF) dx = totNext;
+    } else if (dPrev < dNext && totPrev <= totNext + 4) {
+        if (totPrev < INF) dx = totPrev;
+    } else {
+        int pick = (totNext < totPrev) ? totNext : totPrev;
+        if (pick < INF) dx = pick;
+    }
 }
 
 // Lookup (q_iv, S_iv) in global NetNodeTable (only called when sumQ[child] > 0!)
@@ -470,7 +603,10 @@ __global__ void gpu_price_warp_kernel(
 
         uint8_t sinkType = dg.nodeType[sink];
         int32_t sinkTile = dg.tileAddr[sink];
+        int16_t sinkTileX = dg.nodeTileX[sink], sinkTileY = dg.nodeTileY[sink];
         int16_t sinkBegX = dg.begX[sink], sinkBegY = dg.begY[sink];
+        int8_t  connSLR = dg.connSLRFlags[c];
+        int8_t  sinkSLR = dg.nodeSLR[sink];
 
         float crit = dg.crit[c];
         float rawW = 1.0f - crit;
@@ -507,7 +643,7 @@ __global__ void gpu_price_warp_kernel(
         seq = __shfl_sync(0xffffffff, seq, 0);
 
         while (true) {
-            int32_t uSlot = -1, u = -1, rStart = 0, rEnd = 0;
+            int32_t uSlot = -1, u = -1, rStart = 0, rEnd = 0, gpTile = -1;
             float uG = 0.0f;
             int done = 0;
             if (lane == 0) {
@@ -523,6 +659,8 @@ __global__ void gpu_price_warp_kernel(
                         foundSlot = uSlot;
                         done = 1;
                     } else {
+                        int32_t pSlot = wPrev[uSlot];
+                        if (pSlot >= 0) gpTile = dg.tileAddr[wKey[pSlot]];
                         rStart = dg.rowPtr[u];
                         rEnd = dg.rowPtr[u + 1];
                     }
@@ -534,9 +672,11 @@ __global__ void gpu_price_warp_kernel(
             uSlot  = __shfl_sync(0xffffffff, uSlot, 0);
             u      = __shfl_sync(0xffffffff, u, 0);
             uG     = __shfl_sync(0xffffffff, uG, 0);
+            gpTile = __shfl_sync(0xffffffff, gpTile, 0);
             rStart = __shfl_sync(0xffffffff, rStart, 0);
             rEnd   = __shfl_sync(0xffffffff, rEnd, 0);
             bool longParent = (dg.nodeFlags[u] & 1) != 0;
+            uint8_t uType = dg.nodeType[u];
             int deg = rEnd - rStart;
             bool earlyBreak = false;
 
@@ -555,10 +695,11 @@ __global__ void gpu_price_warp_kernel(
                     if (isTgt) {
                         valid = true;
                         uint8_t ct = dg.nodeType[child];
-                        if (ct >= 5) earlyT = true;
+                        if (ct >= 5 && ct <= 8) earlyT = true;
                         else earlyT = (dg.sumQ[child] < 0.01f);
                     } else {
-                        valid = is_accessible_dev(dg, child, netId, sink, sinkType, sinkTile,
+                        valid = is_accessible_dev(dg, child, uType, gpTile, netId, connSLR, sinkSLR,
+                                                  sinkType, sinkTile, sinkTileX, sinkTileY,
                                                   sinkBegX, sinkBegY, xMin, xMax, yMin, yMax);
                     }
                     if (valid) {
@@ -568,8 +709,19 @@ __global__ void gpu_price_warp_kernel(
                                                   applyBias, biasCoeff, netXC, netYC);
                         float extra = (longParent && ((dg.nodeFlags[child] & 1) != 0)) ? 45.0f : 0.0f;
                         newG = uG + pc + dlyW * (dg.delay[child] + extra);
-                        int dx = abs((int)dg.endX[child] - (int)sinkBegX);
-                        int dy = abs((int)dg.endY[child] - (int)sinkBegY);
+                        int16_t cx = dg.endX[child], cy = dg.endY[child];
+                        int8_t cSLR = dg.nodeSLR[child];
+                        if (dg.nodeType[child] == 9 && connSLR != 0) {
+                            cy = (int16_t)(dg.endY[u] + (connSLR > 0 ? dg.sllLength : -dg.sllLength));
+                            cSLR = (int8_t)(dg.nodeSLR[u] + connSLR);
+                        }
+                        int dx = abs((int)cx - (int)sinkBegX);
+                        int dy = abs((int)cy - (int)sinkBegY);
+                        if (connSLR != 0) {
+                            adjust_slr_delta(dx, dy, cx, sinkBegX, cSLR, sinkSLR,
+                                             xMin, xMax, dg.maxColX, dg.sllLength,
+                                             dg.nextLagunaCol, dg.prevLagunaCol);
+                        }
                         newF = newG + estWl * (float)(dx + dy) + estDlyW * (0.32f * dx + 0.16f * dy);
                     }
                 }
@@ -1044,6 +1196,60 @@ static inline void lookup_ht_host(
     qiv = 0.0f; Siv = 0.0f;
 }
 
+static inline bool is_accessible_host(
+    const Problem& P, int32_t ch, uint8_t parentType, int32_t grandParentTile,
+    int32_t netId, int8_t connSLR, int8_t sinkSLR,
+    uint8_t sinkType, int32_t sinkTile, int16_t sinkTileX, int16_t sinkTileY,
+    int16_t sinkBegX, int16_t sinkBegY,
+    int xMin, int xMax, int yMin, int yMax)
+{
+    int cx = P.endX[ch], cy = P.endY[ch];
+    if (cx < xMin || cx > xMax || cy < yMin || cy > yMax) return false;
+    uint8_t ct = P.nodeType[ch];
+    uint8_t cfl = P.nodeFlags[ch];
+    if (ct == 0 || ct == 9 || ct == 10 || ct == 11) {
+        if (ct == 0) {
+            if (is_local_type(parentType)) {
+                if ((cfl & 4) == 0) return false;
+                if (connSLR == 0 || P.nodeSLR[ch] == sinkSLR) return false;
+            } else if (parentType == 9 && grandParentTile >= 0 && P.tileAddr[ch] == grandParentTile) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (ct >= 5 && ct <= 8) {
+        return ((cfl & 2) != 0) && (P.ownerNet[ch] == netId);
+    }
+    if (connSLR != 0 && ct >= 12 && ct <= 15 && P.nodeSLR[ch] != sinkSLR) {
+        bool north = (ct == 12 || ct == 14);
+        bool south = (ct == 13 || ct == 15);
+        return (north && connSLR > 0) || (south && connSLR < 0);
+    }
+    if (sinkType == 5 || sinkType == 2) {
+        if (is_west_local_type(ct) || ct == 4) return false;
+    } else if (sinkType == 6 || sinkType == 3) {
+        if (is_east_local_type(ct) || ct == 4) return false;
+    } else if (sinkType == 7) {
+        if (P.isVersal()) {
+            if (P.tileAddr[ch] == sinkTile) return (ct == 4);
+            if ((cfl & 8) == 0) return false;
+            return (P.nodeTileY[ch] == sinkTileY) && (std::abs((int)P.nodeTileX[ch] - (int)sinkTileX) <= 1);
+        } else {
+            return (P.tileAddr[ch] == sinkTile) && (ct == 1);
+        }
+    } else if (sinkType == 8) {
+        return false;
+    }
+    if (P.tileAddr[ch] == sinkTile) return true;
+    if (P.isVersal()) {
+        uint8_t vTag = (cfl >> 4) & 3;
+        if (vTag == 2) return (P.nodeTileY[ch] == sinkTileY) && (cx == sinkTileX);
+        return false;
+    }
+    return (cx == sinkBegX) && (std::abs(cy - (int)sinkBegY) <= 1);
+}
+
 static int cpu_fallback_astar(
     const Problem& P, const std::vector<float>& sumQ, const std::vector<float>& mu,
     const uint64_t* htKey, const int32_t* htEp, const float* htQ, const float* htS,
@@ -1059,7 +1265,9 @@ static int cpu_fallback_astar(
     int xMin = P.bbXMin[c], xMax = P.bbXMax[c], yMin = P.bbYMin[c], yMax = P.bbYMax[c];
     uint8_t sinkType = P.nodeType[sink];
     int sinkTile = P.tileAddr[sink];
-    int sinkBegX = P.begX[sink], sinkBegY = P.begY[sink];
+    int16_t sinkTileX = P.nodeTileX[sink], sinkTileY = P.nodeTileY[sink];
+    int16_t sinkBegX = P.begX[sink], sinkBegY = P.begY[sink];
+    int8_t connSLR = P.connSLRFlags[c], sinkSLR = P.nodeSLR[sink];
 
     float rawW = 1.0f - crit;
     float wBase = std::max(par.wBaseFloor, rawW);
@@ -1108,23 +1316,16 @@ static int cpu_fallback_astar(
         if (isTgt(u)) { found = u; break; }
         float uG = sc.g[u];
         bool lp = (P.nodeFlags[u] & 1) != 0;
+        uint8_t uType = P.nodeType[u];
+        int32_t gpTile = (sc.prev[u] >= 0) ? P.tileAddr[sc.prev[u]] : -1;
         for (int e = P.rowPtr[u]; e < P.rowPtr[u + 1]; e++) {
             int ch = P.colIdx[e];
             if (sc.vis[ch] == seq) continue;
             bool tgt = isTgt(ch);
             if (!tgt) {
-                int cx = P.endX[ch], cy = P.endY[ch];
-                if (cx < xMin || cx > xMax || cy < yMin || cy > yMax) continue;
-                uint8_t ct = P.nodeType[ch];
-                if (ct >= 5) {
-                    if ((P.nodeFlags[ch] & 2) == 0 || P.ownerNet[ch] != netId) continue;
-                } else if (ct >= 1) {
-                    if (sinkType == 5 || sinkType == 2) { if (ct == 3 || ct == 4) continue; }
-                    else if (sinkType == 6 || sinkType == 3) { if (ct == 2 || ct == 4) continue; }
-                    else if (sinkType == 7) { if (P.tileAddr[ch] != sinkTile || ct != 1) continue; }
-                    else if (sinkType == 8) continue;
-                    if (P.tileAddr[ch] != sinkTile && !(cx == sinkBegX && std::abs(cy - sinkBegY) <= 1)) continue;
-                }
+                if (!is_accessible_host(P, ch, uType, gpTile, netId, connSLR, sinkSLR,
+                                        sinkType, sinkTile, sinkTileX, sinkTileY,
+                                        sinkBegX, sinkBegY, xMin, xMax, yMin, yMax)) continue;
             }
             float sq = sumQ[ch], base = P.baseCost[ch], hist = 1.0f + mu[ch];
             float sBase = 1.0f, nodeCost;
@@ -1147,10 +1348,21 @@ static int cpu_fallback_astar(
             float pc = nodeCost + wl * P.length[ch] * sBase;
             float extra = (lp && ((P.nodeFlags[ch] & 1) != 0)) ? 45.0f : 0.0f;
             float ng = uG + pc + dlyW * (P.delay[ch] + extra);
-            int dx = std::abs((int)P.endX[ch] - sinkBegX), dy = std::abs((int)P.endY[ch] - sinkBegY);
+            int16_t hY = P.endY[ch];
+            int8_t  hSLR = P.nodeSLR[ch];
+            if (P.nodeType[ch] == 9 && connSLR != 0) {
+                hY = (int16_t)(P.endY[u] + (connSLR > 0 ? P.sllLength : -P.sllLength));
+                hSLR = (int8_t)(P.nodeSLR[u] + connSLR);
+            }
+            int dx = std::abs((int)P.endX[ch] - (int)sinkBegX), dy = std::abs((int)hY - (int)sinkBegY);
+            if (connSLR != 0) {
+                adjust_slr_delta(dx, dy, P.endX[ch], sinkBegX, hSLR, sinkSLR,
+                                 (int16_t)xMin, (int16_t)xMax, P.maxColX, P.sllLength,
+                                 P.nextLagunaCol.data(), P.prevLagunaCol.data());
+            }
             float nf = ng + estWl * (dx + dy) + estDlyW * (0.32f * dx + 0.16f * dy);
             sc.vis[ch] = seq; sc.g[ch] = ng; sc.prev[ch] = u;
-            if (tgt && (P.nodeType[ch] >= 5 || sq < 0.01f)) {
+            if (tgt && ((P.nodeType[ch] >= 5 && P.nodeType[ch] <= 8) || sq < 0.01f)) {
                 found = ch;
                 goto done_astar;
             }
@@ -1354,24 +1566,27 @@ int main(int argc, char** argv) {
     double tGpu0 = now_s();
     DevGraph dg{};
     dg.N = P.N; dg.E = P.E; dg.C = P.C; dg.M = P.M;
+    dg.archFlags = P.archFlags; dg.maxColX = P.maxColX; dg.sllLength = P.sllLength;
     auto upload = [](auto*& dptr, const auto& vec) {
         size_t bytes = vec.size() * sizeof(vec[0]);
         CUDA_CHECK(cudaMalloc(&dptr, std::max<size_t>(bytes, 16)));
         if (bytes > 0) CUDA_CHECK(cudaMemcpy(dptr, vec.data(), bytes, cudaMemcpyHostToDevice));
     };
+    upload(dg.nextLagunaCol, P.nextLagunaCol); upload(dg.prevLagunaCol, P.prevLagunaCol);
     upload(dg.rowPtr, P.rowPtr); upload(dg.colIdx, P.colIdx);
     upload(dg.baseCost, P.baseCost); upload(dg.delay, P.delay);
     upload(dg.endX, P.endX); upload(dg.endY, P.endY);
     upload(dg.begX, P.begX); upload(dg.begY, P.begY); upload(dg.length, P.length);
     upload(dg.tileAddr, P.tileAddr);
     upload(dg.nodeType, P.nodeType); upload(dg.nodeFlags, P.nodeFlags); upload(dg.ownerNet, P.ownerNet);
+    upload(dg.nodeSLR, P.nodeSLR); upload(dg.nodeTileX, P.nodeTileX); upload(dg.nodeTileY, P.nodeTileY);
     upload(dg.netXCenter, P.netXCenter); upload(dg.netYCenter, P.netYCenter);
     upload(dg.netFanout, P.netFanout); upload(dg.netDoubleHpwl, P.netDoubleHpwl);
     upload(dg.connNet, P.connNet); upload(dg.connSrc, P.connSrc); upload(dg.connSink, P.connSink);
     upload(dg.connAltStart, P.connAltStart); upload(dg.connAltCount, P.connAltCount);
     upload(dg.bbXMin, P.bbXMin); upload(dg.bbXMax, P.bbXMax);
     upload(dg.bbYMin, P.bbYMin); upload(dg.bbYMax, P.bbYMax);
-    upload(dg.connAltSinks, P.connAltSinks);
+    upload(dg.connAltSinks, P.connAltSinks); upload(dg.connSLRFlags, P.connSLRFlags);
 
     CUDA_CHECK(cudaMalloc(&dg.sumQ, P.N * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&dg.G,    P.N * sizeof(float)));
@@ -1858,7 +2073,10 @@ int main(int argc, char** argv) {
                 int xMin = P.bbXMin[c] - bbPad, xMax = P.bbXMax[c] + bbPad;
                 int yMin = P.bbYMin[c] - bbPad, yMax = P.bbYMax[c] + bbPad;
                 uint8_t sinkType = P.nodeType[sink];
-                int sinkTile = P.tileAddr[sink], sinkBegX = P.begX[sink], sinkBegY = P.begY[sink];
+                int sinkTile = P.tileAddr[sink];
+                int16_t sinkTileX = P.nodeTileX[sink], sinkTileY = P.nodeTileY[sink];
+                int16_t sinkBegX = P.begX[sink], sinkBegY = P.begY[sink];
+                int8_t connSLR = P.connSLRFlags[c], sinkSLR = P.nodeSLR[sink];
                 float cr = crit[c], rawW = 1.0f - cr;
                 float wBase = std::max(par.wBaseFloor, rawW);
                 float wCong = std::pow(rawW, par.congPower);
@@ -1890,23 +2108,16 @@ int main(int argc, char** argv) {
                     if (isTgt(u)) { found = u; break; }
                     float uG = polSc.g[u];
                     bool lp = (P.nodeFlags[u] & 1) != 0;
+                    uint8_t uType = P.nodeType[u];
+                    int32_t gpTile = (polSc.prev[u] >= 0) ? P.tileAddr[polSc.prev[u]] : -1;
                     for (int e = P.rowPtr[u]; e < P.rowPtr[u + 1]; e++) {
                         int ch = P.colIdx[e];
                         if (polSc.vis[ch] == seq) continue;
                         bool tgt = isTgt(ch);
                         if (!tgt) {
-                            int cx = P.endX[ch], cy = P.endY[ch];
-                            if (cx < xMin || cx > xMax || cy < yMin || cy > yMax) continue;
-                            uint8_t ct = P.nodeType[ch];
-                            if (ct >= 5) {
-                                if ((P.nodeFlags[ch] & 2) == 0 || P.ownerNet[ch] != netId) continue;
-                            } else if (ct >= 1) {
-                                if (sinkType == 5 || sinkType == 2) { if (ct == 3 || ct == 4) continue; }
-                                else if (sinkType == 6 || sinkType == 3) { if (ct == 2 || ct == 4) continue; }
-                                else if (sinkType == 7) { if (P.tileAddr[ch] != sinkTile || ct != 1) continue; }
-                                else if (sinkType == 8) continue;
-                                if (P.tileAddr[ch] != sinkTile && !(cx == sinkBegX && std::abs(cy - sinkBegY) <= 1)) continue;
-                            }
+                            if (!is_accessible_host(P, ch, uType, gpTile, netId, connSLR, sinkSLR,
+                                                    sinkType, sinkTile, sinkTileX, sinkTileY,
+                                                    sinkBegX, sinkBegY, xMin, xMax, yMin, yMax)) continue;
                         }
                         int occV = dOcc[ch];
                         float base = P.baseCost[ch], hist = 1.0f + hMu[ch];
@@ -1928,10 +2139,21 @@ int main(int argc, char** argv) {
                         float pc = nodeCost + wl * P.length[ch] * sBase;
                         float extra = (lp && ((P.nodeFlags[ch] & 1) != 0)) ? 45.0f : 0.0f;
                         float ng = uG + pc + dlyW * (P.delay[ch] + extra);
-                        int dx = std::abs((int)P.endX[ch] - sinkBegX), dy = std::abs((int)P.endY[ch] - sinkBegY);
+                        int16_t hY = P.endY[ch];
+                        int8_t  hSLR = P.nodeSLR[ch];
+                        if (P.nodeType[ch] == 9 && connSLR != 0) {
+                            hY = (int16_t)(P.endY[u] + (connSLR > 0 ? P.sllLength : -P.sllLength));
+                            hSLR = (int8_t)(P.nodeSLR[u] + connSLR);
+                        }
+                        int dx = std::abs((int)P.endX[ch] - (int)sinkBegX), dy = std::abs((int)hY - (int)sinkBegY);
+                        if (connSLR != 0) {
+                            adjust_slr_delta(dx, dy, P.endX[ch], sinkBegX, hSLR, sinkSLR,
+                                             (int16_t)xMin, (int16_t)xMax, P.maxColX, P.sllLength,
+                                             P.nextLagunaCol.data(), P.prevLagunaCol.data());
+                        }
                         float nf = ng + estWl * (dx + dy) + estDlyW * (0.32f * dx + 0.16f * dy);
                         polSc.vis[ch] = seq; polSc.g[ch] = ng; polSc.prev[ch] = u;
-                        if (tgt && (P.nodeType[ch] >= 5 || occV == 0)) { found = ch; goto done_pol; }
+                        if (tgt && ((P.nodeType[ch] >= 5 && P.nodeType[ch] <= 8) || occV == 0)) { found = ch; goto done_pol; }
                         pq.push({nf, ch});
                     }
                 }

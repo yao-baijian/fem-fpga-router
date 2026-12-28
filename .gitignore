@@ -5,7 +5,9 @@ build/
 *.so
 gpu_femroute
 gpu_femroute_*
+cpu_femroute*
 !cuda/*.cu
+!cpp/*.cpp
 
 # Large EDA artifacts & experiment outputs (always keep on non-system experiment disk)
 *.dcp

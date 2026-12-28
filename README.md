@@ -2,31 +2,32 @@
 
 **GPU-FEMRoute** 将真实 FPGA 详细布线建模为时序感知的自由能最小化（Free Energy Minimization, FEM）连续松弛与动态列生成问题。与传统顺序协商布线器（PathFinder / RWRoute / CUFR）不同，FEM 针对连续平均场（`sumQ`, `netL`, `mu`）的定价（pricing）是 **100% 只读无锁** 的，使得数千条存在空间重叠的连接能够在 GPU warp 上真正并行搜索，并通过临界度排序的高斯-赛德尔分批 softmax 扫描与紧凑活跃槽位（compact active-set gather）异构 CPU 尾延迟处理实现极速高质量收敛。
 
-所有评测均面向真实 **Xilinx UltraScale+ (`xczu7ev-ffvc1156-2-e`, ZCU106 单 die)** 器件，从锁定布局与 LUT 引脚的未布线 `start.dcp` 出发，严禁使用 Vivado 路线生成候选，并全部经 **Vivado 2023.2**（0 Vivado 补布）独立校验布线合法性与静态时序分析（STA）。
+所有评测均面向真实 **Xilinx / AMD FPGA 器件物理数据库**（已验证覆盖 **UltraScale+ 1-SLR ZCU106 `xczu7ev`**、**UltraScale 20 nm VCU108 `xcvu095`**、**UltraScale+ 2-SLR HBM Alveo U50 `xcu50`** 与 **Versal 7 nm HBM Alveo V80 `xcv80`**），从锁定布局与 LUT 引脚的未布线 `start.dcp` 出发，严禁使用 Vivado 路线生成候选，并全部经 **Vivado 2023.2**（0 Vivado 补布）独立校验布线合法性与静态时序分析（STA）。
 
 ---
 
-## 协作与研究进度（2026-12-28 16:12 +08:00）
+## 协作与研究进度（2026-12-28 17:02 +08:00）
 
-- **当前目标**：在 20+ 套涵盖多核 64 位 RISC-V SoC 与大规模 AI 加速器的真实 UltraScale+ 基准上，系统证明 `GPU-FEMRoute` 相对 `Vivado 2023.2 Native`、`RWRoute` 及 8 线程并行 `CUFR (8t HUS)` 的端到端可布线性、时序（WNS/TNS）与加速比优势。
-- **最新进展**（负责人：byao；证据见 [EXP-001](log/experiments/EXP-001-gpu-femroute-21bench.md)）：
-  - **21 套基准（19 套非玩具级 `>=1,000` nets + 2 套小规模）已完成全部 4 款 Router 的 Vivado 2023.2 独立验证**，信号线错线全为 **`0`**、Vivado 补布 **`0`**，FEM 保留率 **`99.84%–100.00%`**。
+- **当前目标**：在 20+ 套涵盖多核 64 位 RISC-V SoC 与大规模 AI 加速器的真实 FPGA 基准上，系统证明 `GPU-FEMRoute` 跨多代硅工艺（20 nm / 16 nm / 7 nm）与多 die（Multi-SLR Laguna）架构相对 `Vivado 2023.2 Native`、`RWRoute` 及 `CUFR (8t HUS)` 的端到端可布线性、时序（WNS/TNS）与加速比优势。
+- **最新进展**（负责人：byao；证据见 [EXP-001](log/experiments/EXP-001-gpu-femroute-21bench.md) · [EXP-002](log/experiments/EXP-002-multi-arch-fem2.md)）：
+  - **ZCU106 (`xczu7ev`) 21 套基准（19 套非玩具级 `>=1,000` nets + 2 套小规模）已完成全部 4 款 Router 的 Vivado 2023.2 独立验证**，信号线错线全为 **`0`**、Vivado 补布 **`0`**，FEM 保留率 **`99.84%–100.00%`**。
   - **19 套非玩具级核心集 (`>=1,000` nets)**：
     - 几何平均加速比：**`5.77×`** vs Vivado Native、**`4.48×`** vs RWRoute、**`3.09×`** vs CUFR (8t HUS)（19/19 全部快于三者）。
-    - 时序 WNS：对 `RWRoute` **15 胜 1 平 3 负**（均值 **`+1.036 ns`**，中位数 **`+0.364 ns`**）；对 `CUFR (8t)` **11 胜 1 平 7 负**（中位数 **`+0.091 ns`**）；在 6 套真实电路上直接超越 `Vivado Native` WNS。
+    - 时序 WNS：对 `RWRoute` **15 胜 1 平 3 负**（均值 **`+1.036 ns`**，中位数 **`+0.364 ns`**）；对 `CUFR (8t)` **11 胜 1 平 7 负**（中位数 **`+0.091 ns`**）；在 7 套真实电路上优于或持平 `Vivado Native` WNS。
   - **超大规模子集 (`>=60,000` nets, `n=6`：`lu64pe` 135k、`rocket2` 106k、`mcml` 68k、`lstm` 67k、`lu32pe` 66k、`rocket4_med` 63k)**：
     - 几何平均加速比进一步扩大至 **`6.43×`** vs Vivado、**`6.54×`** vs RWRoute、**`4.48×`** vs CUFR (8t)。
     - 对 `RWRoute` 实现 **6 胜 0 负全胜**，平均 WNS 领先 **`+2.622 ns`**（中位数 **`+1.342 ns`**）。
-- **正在进行**：
-  - 本地 `RWRoute` / `CUFR 8t` 基线队列正在补齐 7 套新构建的超大规模基准（含 28.7 万网 / **104 万连接** 的 `gemm_layer`、18.3 万网 `clstm_med`、16.2 万网 `tpu_large_ws`、9.7 万网 `clstm_small`、**8 核 `rocket8_small`** 8.9 万网、`dla_small` 8.2 万网、`spmv` 1.2 万网）。
-  - `acf3019_byao` 正在构建 4 核满配 FPU+L2 **`rocket4_full`** 与 **`bwave_float_large`**。
-- **阻塞与风险**：
-  - `4090_server` (`eez271.ee.ust.hk:22`) 自 2026-12-28 16:05 +08:00 起暂时网络超时不可达；上述 7 套新大规模基准中已有 5 套 `graph.bin` 提前上传至 `4090_server:~/femroute_gpu/`，待恢复连接后即可一键补跑 GPU 求解并并入总表。
-- **优先级最高的下一步**：
-  1. 待 `4090_server` 恢复连接后，用 `gpu_femroute` (`v8`) 跑完已导出的 7 套超大规模基准（`spmv` → `dla_small` → `rocket8_small` → `clstm_small` → `tpu_large_ws` → `clstm_med` → `gemm_layer` 1.04M conns），将非玩具级验证规模推至 **26 套**。
-  2. 针对 `lu32pe` / `lu64pe` / `lu8pe` 与 `CUFR 8t` 仍存约 4–9 ns WNS 差距的问题，研究在不牺牲 `final_over = 0` 收敛性的前提下优化 `congPower` 与后期 `effCap` 调度（见 [ideas.md](log/ideas.md)）。
-  3. 补齐 `rocket4_full` 与 `bwave_float_large` 导出与全量评测。
-- **关键链接**：[协作规范](log/protocol.md) · [实验索引](log/experiments/index.md) · [主实验记录 EXP-001](log/experiments/EXP-001-gpu-femroute-21bench.md) · [待验证想法](log/ideas.md) · [最新交接](log/handoffs/2026-12-28-byao.md)
+  - **多 FPGA 架构统一 `FEM2` 引擎升级并实现四架构端到端 Vivado 2023.2 合法性全通**（[EXP-002](log/experiments/EXP-002-multi-arch-fem2.md)）：
+    - **VCU108 (`xcvu095`, 20 nm UltraScale)**：`vcu108_or1200` 0 信号错线、`99.90%` FEM 保留率、WNS **`+0.975 ns`**（优于 `RWRoute +0.500 ns`、`CUFR 8t +0.550 ns`）；`vcu108_bgm`（74.5k conns）0 信号错线。
+    - **Alveo U50 (`xcu50`, 16 nm US+ 2-SLR HBM, `CROSS_SLR`)**：`u50_or1200`（含 **`2,526` 条真实跨 SLR Laguna SLL 连接**，完整时序驱动）实现 **`3,024 / 3,024` 全部布通、`0` 错线、`WNS +0.888 ns`、`WHS +0.042 ns`、`99.92%` FEM 保留率**；双向 SLL 出口坐标启发式将跨 SLR Round-0 提速 **`2,100×`**。
+    - **Alveo V80 (`xcv80`, 7 nm Versal HBM ACAP, `SLR0`)**：`v80_or1200` 纯 FEM 11 轮 **`over = 0`（`100.00%` FEM 保留率）**，经 Vivado 2023.2 验证 **`2,836 / 2,836` 全部布通、`0` 错线、`WNS +1.688 ns`、`WHS +0.035 ns`、`timing_met = true`**。
+- **阻塞与待接手队列**：
+  - `4090_server` (`eez271.ee.ust.hk:22`) 自 2026-12-28 16:05 +08:00 起暂时网络超时；新三架构已通过同源纯 CPU 多核求解器 `cpp/cpu_femroute_v2.cpp` 完成真实 Vivado 2023.2 端到端验证。
+  - 已额外导出 **8 套 ZCU106 超大规模基准**（含 104 万连接的 `gemm_layer`、83 万连接 4 核满配 `rocket4_full`、8 核 `rocket8_small`、`clstm_med`、`tpu_large_ws`、`clstm_small`、`dla_small`、`spmv`），且 `acf3019` 已启动 15 套 VCU108/U50/V80 跨架构基准构建队列，接手同学在任意 CUDA 机器上编译 `make cuda` 即可一键补跑全量 GPU 测速。
+- **优先级最高的下一步**（详细操作命令见 [最新交接](log/handoffs/2026-12-28-byao.md)）：
+  1. 在 CUDA GPU 上编译新版 `FEM2` `cuda/gpu_femroute.cu`（`make cuda`），跑完已导出的 8 套 ZCU106 超大规模基准（推至 27 套非玩具级）及 VCU108 / Alveo U50 / Alveo V80 跨架构 15 套基准并补齐 4-Router 对比。
+  2. 验证 [IDEA-001](log/ideas.md)（分段 `congPower`）与 [IDEA-003](log/ideas.md)（UltraScale / Versal 轻量级 `IntentCode` 延迟校准）。
+- **关键链接**：[协作规范](log/protocol.md) · [实验索引](log/experiments/index.md) · [EXP-001 (ZCU106 21-Bench)](log/experiments/EXP-001-gpu-femroute-21bench.md) · [EXP-002 (Multi-Arch FEM2)](log/experiments/EXP-002-multi-arch-fem2.md) · [待验证想法](log/ideas.md) · [最新交接](log/handoffs/2026-12-28-byao.md)
 
 ---
 
@@ -72,6 +73,17 @@
 
 完整 21 套明细（含小规模对照）及 7 套已导出待跑超大规模基准见 [EXP-001-gpu-femroute-21bench.md](log/experiments/EXP-001-gpu-femroute-21bench.md)。图表可由 `python3 scripts/plot_comparison.py` 一键复现。
 
+### 多架构跨工艺验证汇总（`FEM2` 引擎，Vivado 2023.2 零补布实测）
+
+| 平台 / 硅工艺 | 器件 Part | 基准 | ① 信号错线 / 补布 | ② FEM WNS (ns) | ② 基线对比 WNS (ns) | ④ FEM 保留率 | ④ 跨 SLR / 规模 |
+| --- | --- | --- | :---: | ---: | --- | ---: | --- |
+| **ZCU106 (16 nm US+ 1-SLR)** | `xczu7ev-ffvc1156-2-e` | `or1200` 等 21 套 | **0 / 0** | **+3.593** (`or1200`) | RW `+3.342` / CU `+3.502` / Viv `+3.858` | **99.84%–100.00%** | 单 SLR，最高 135k nets |
+| **VCU108 (20 nm UltraScale)** | `xcvu095-ffva2104-2-e` | `or1200` / `bgm` | **0* / 0** | **+0.975** (`or1200`) | RW `+0.500` / CU `+0.550` / Viv `+2.155` | **99.90%–99.92%** | 1-SLR，最高 74.5k conns |
+| **Alveo U50 (16 nm US+ 2-SLR HBM)** | `xcu50-fsvh2104-2-e` | `or1200` (`CROSS_SLR`) | **0 / 0** | **+0.888** (TD, `WHS +0.042`) | `3,024 / 3,024` 全部合法布通 | **99.92%** | **2,526 条跨 SLR Laguna SLL** |
+| **Alveo V80 (7 nm Versal HBM ACAP)** | `xcv80-lsva4737-2MHP-e-S` | `or1200` (`SLR0`) | **0 / 0** | **+1.688** (NTD, `WHS +0.035`) | Viv `+3.326`（`2,836 / 2,836` 全通） | **100.00%** | 7 nm Versal 11 轮纯 FEM 归零 |
+
+> 详见 [EXP-002-multi-arch-fem2.md](log/experiments/EXP-002-multi-arch-fem2.md)。标 `*` 为上游 RapidWright 在 20 nm UltraScale 上对未布线 `GLOBAL_LOGIC0`（GND）的共同局限（`RWRoute` / `CUFR` / `FEMBridge` 一致，信号网络错线均为 `0`）。
+
 ---
 
 ## 仓库结构
@@ -79,21 +91,26 @@
 ```text
 .
 ├── cuda/
-│   ├── gpu_femroute.cu            # 统一默认版 Hybrid CUDA GPU-FEMRoute (v8)
+│   ├── gpu_femroute.cu            # 统一多架构 FEM2 Hybrid CUDA GPU-FEMRoute (支持 US / US+ Multi-SLR / Versal)
 │   └── gpu_femroute_v10_exp.cu    # 实验版：高关键度保护 + 单调扩框 polish (v10)
+├── cpp/
+│   └── cpu_femroute_v2.cpp        # 同源多核 OpenMP CPU 参照与验证求解器（FEM1/FEM2 无 GPU 可直接跑）
 ├── src/com/xilinx/rapidwright/
-│   ├── rwroute/FEMBridge.java     # RapidWright <-> GPU 二进制图导出/路线回写桥接（含 exact intraSiteDelay STA 修复）
+│   ├── rwroute/FEMBridge.java     # RapidWright <-> GPU/CPU FEM2 图导出与路线回写桥接（含 exact intraSiteDelay STA 修复与 Versal/Laguna 支持）
 │   ├── rwroute/FEMRoute.java      # CPU Java FEM 原型参考实现
 │   ├── rwroute/{RWRoute,CUFR}.java# 同源匹配基线（Apache-2.0，来源见 PROVENANCE.txt）
 │   └── timing/TimingGraph.java    # fixMuxTiming 修正
 ├── vivado/
-│   ├── build_bench_{auto,multi}.tcl # 真实 xczu7ev OOC 基准构建脚本
+│   ├── build_bench_{auto,multi}.tcl # ZCU106 (xczu7ev) OOC 基准构建脚本
+│   ├── build_bench_arch.tcl         # 多架构构建脚本（支持 VCU108 / Alveo U50 CROSS_SLR / Alveo V80 SLR0）
 │   ├── dump_all_dsp_delay.tcl       # DSP 时序模型导出
-│   └── eval.tcl                     # Vivado 2023.2 独立合法性与 STA 校验脚本
+│   └── eval.tcl                     # Vivado 2023.2 独立合法性与 STA 校验脚本（架构无关）
 ├── scripts/
 │   ├── eval_remote.sh             # 远端 Vivado 2023.2 零补布验证封装
+│   ├── plot_comparison.py         # 4-Router 对比图生成脚本
 │   ├── qor.py                     # route.rpt / timing.rpt 结构化解析
 │   └── summarize_results.py       # 多求解器汇总报表脚本
+├── docs/figures/                  # README 对比图
 ├── log/                           # 研究规范、实验记录、想法与交接
 ├── Makefile
 ├── PROVENANCE.txt
@@ -105,21 +122,22 @@
 ## 快速构建与运行
 
 ```bash
-# 1. 编译 CUDA GPU-FEMRoute（默认 sm_89 / RTX 4090）与 Java RapidWright 桥接
+# 1. 编译 CUDA GPU-FEMRoute（默认 sm_89 / RTX 4090）、CPU OpenMP 参照版与 Java RapidWright 桥接
 make cuda ARCH=sm_89
+make cpu
 make java RWJAR=/path/to/rapidwright-2025.1.3-standalone-lin64.jar
 
-# 2. 从未布线 start.dcp 导出器件布线图与精确 STA 时序图
-java -Xmx36g -cp build/classes:$RWJAR com.xilinx.rapidwright.rwroute.FEMBridge export \
+# 2. 从未布线 start.dcp 导出 FEM2 多架构布线图（UltraScale+ / U50 时序驱动；VCU108 / Versal V80 加 --nonTimingDriven）
+java -Xmx36g -Dfem.fixMuxTiming=true -cp build/classes:$RWJAR com.xilinx.rapidwright.rwroute.FEMBridge export \
   designs/rocket2/start.dcp gpu_export/rocket2 \
   --maskNodesCrossRCLK --dspTimingDataFolder designs/rocket2/dsp
 
-# 3. 运行 Hybrid CUDA GPU-FEMRoute 求解
+# 3. 运行 Hybrid CUDA GPU-FEMRoute 求解（或无 GPU 时用 ./cpu_femroute_v2）
 CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=48 \
   ./gpu_femroute gpu_export/rocket2/graph.bin runs/rocket2/routes.bin
 
 # 4. 写回物理 DCP 并通过 Vivado 2023.2 独立验证（0 补布）
-java -Xmx36g -cp build/classes:$RWJAR com.xilinx.rapidwright.rwroute.FEMBridge import \
+java -Xmx36g -Dfem.fixMuxTiming=true -cp build/classes:$RWJAR com.xilinx.rapidwright.rwroute.FEMBridge import \
   designs/rocket2/start.dcp gpu_export/rocket2/node_map.bin \
   runs/rocket2/routes.bin runs/rocket2/routed.dcp \
   --maskNodesCrossRCLK --dspTimingDataFolder designs/rocket2/dsp

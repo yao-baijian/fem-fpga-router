@@ -11,7 +11,15 @@
 
 ## IDEA-002：百万级连接全芯片基准扩展（`gemm_layer` 1.04M conns、`clstm_med`、`tpu_large_ws`、`rocket8_small`、`rocket4_full`）
 
-- **状态**：数据准备基本完成（7 套已导出，5 套已上传至 `4090_server`）
+- **状态**：数据准备完成（含 `rocket4_full` 共 8 套超大基准全部导出完毕，其中 5 套已上传至 `4090_server`）
 - **目标**：证明 `GPU-FEMRoute` 在单卡 `< 5 GB` VRAM 约束下可扩展至 `1,000,000+` connections 与 8 核 RISC-V SoC，并展示随规模增大加速比进一步提升的趋势。
 - **优先级**：P0（`4090_server` 恢复连接后第一时间执行）
 - **负责人**：byao
+
+## IDEA-003：多 FPGA 架构 GPU 全量评测与 UltraScale / Versal 轻量级线延迟校准
+
+- **状态**：`FEM2` 多架构引擎已实现并在 VCU108（UltraScale 20 nm）、Alveo U50（2-SLR HBM 跨 SLR Laguna）、Alveo V80（Versal 7 nm ACAP）完成端到端 Vivado 2023.2 合法性验证（见 [EXP-002](experiments/EXP-002-multi-arch-fem2.md)）
+- **观察**：RapidWright 仅内置 UltraScale+ 延迟表（`timing/ultrascaleplus/`），因此 `xcvu095`（VCU108）与 `xcv80`（Alveo V80）当前只能以 `--nonTimingDriven` 运行（Alveo U50 支持完整时序驱动 + 跨 SLR Laguna）。在 `vcu108_bgm` 上，缺乏时序权重会导致非时序驱动布线出现较大路径绕行。
+- **假设**：从 Vivado 2023.2 对 `xcvu095` 与 `xcv80` 抽样标定按 `IntentCode` / 长度分组的轻量级线延迟表并注入 `FEM2` 图，可使 `GPU-FEMRoute` 在 RapidWright 原生不支持时序驱动的 UltraScale / Versal 器件上也具备时序感知能力。
+- **优先级**：P1（先在 4090 上跑完 `vcu108_*` / `u50_*` / `v80_*` 15 套跨架构基准，再做延迟校准）
+- **负责人**：byao / 接手同学
