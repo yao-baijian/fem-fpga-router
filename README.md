@@ -93,20 +93,20 @@ Metrics are ordered strictly by priority: **① Legality → ② Vivado 2023.2 T
 | **Alveo V80** *(7 nm Versal)* | `v80_or1200` | **0 / 0** | **+2.212** *(NTD)* | +3.326 | `+1.716` / `+2.050` | **1.97** | 66.28 | **33.6×** *(5.0× / 3.8×)* | **100.00%** | `SLR0`, `Nodes popped = 0` |
 | **Alveo V80** *(7 nm Versal)* | `v80_bgm` | **0 / 0** | **-0.866** *(NTD)* | +1.375 | `-1.252` / `-0.653` | **9.60** | 181.47 | **18.9×** *(5.0× / 2.6×)* | **99.99%** | `SLR0`, `Nodes popped = 0` |
 | **Alveo V80** *(7 nm Versal)* | `v80_rocket4_med` | **0 / 0** | **-2.069** *(NTD)* | +1.481 | `-2.472` / `-1.787` | **36.64** | 350.10 | **9.6×** *(8.1× / 4.1×)* | **99.99%** | `SLR0`, 4-Core, `pop = 0` |
-| **Alveo V80** *(7 nm Versal)* | `v80_lstm` | **0 / 0** | **+5.170** 🏆 *(NTD)* | +3.832 | — | **10.65** | 397.12 | **37.3×** | **99.99%** | `15.4M` nodes, `pop = 0` |
-| **Alveo V80** *(7 nm Versal)* | `v80_lu32pe` | **0 / 0** | -25.174 *(NTD)* | -17.470 | — | **23.06** | 1009.77 | **43.8×** | **100.00%** | `8.4M` nodes, `pop = 0` |
-| **Alveo V80 GeoMean (`n=5`)** | — | **0 / 0 (5/5)** | — | — | — | — | — | **25.08× vs. Vivado** | **99.99%–100%** | **5/5 zero Java warm-repair** |
+| **Alveo V80** *(7 nm Versal)* | `v80_lstm` | **0 / 0** | **+5.170** 🏆 *(NTD)* | +3.832 | `+5.055` / `+5.345` | **10.65** | 397.12 | **37.3×** *(7.0× / 6.1×)* | **99.99%** | `15.4M` nodes, `pop = 0` |
+| **Alveo V80** *(7 nm Versal)* | `v80_lu32pe` | **0 / 0** | **-25.174** *(NTD)* | -17.470 | `-25.276` / `-25.830` | **23.06** | 1009.77 | **43.8×** *(4.2× / 2.2×)* | **100.00%** | `8.4M` nodes, `pop = 0` |
+| **Alveo V80 GeoMean (`n=5`)** | — | **0 / 0 (5/5)** | **5/0/0 vs RW** | — | — | — | — | **25.08× Viv · 5.67× RW · 3.52× CU** | **99.99%–100%** | **5/5 zero Java warm-repair** |
 | **Alveo U50** *(16 nm 2-SLR)* | `u50_or1200` | **0 / 0** | +1.032 *(TD)* | +2.034 | `+1.528` / `+1.658` | **5.16** | 31.74 | **6.2×** *(3.8× / 3.1×)* | **99.98%** | **2,526 SLL**, `pop = 0` |
 | **Alveo U50** *(16 nm 2-SLR)* | `u50_bgm` | **0 / 0** | **-0.178** *(TD)* | +0.955 | `-0.535` / `-0.336` | **9.60** | 69.84 | **7.3×** *(4.2× / 2.6×)* | **99.98%** | **928 SLL**, `pop = 0` |
 | **Alveo U50** *(16 nm 2-SLR)* | `u50_rocket4_med` | **0 / 0** | **+1.546** *(TD)* | +2.397 | `+0.802` / `+1.153` | **39.15** | 212.85 | **5.4×** *(6.4× / 3.4×)* | **99.99%** | **902 SLL**, `pop = 0` |
-| **Alveo U50** *(16 nm 2-SLR)* | `u50_lstm` | **0 / 0** | +4.846 *(TD)* | +5.000 | `+5.202` / — | **77.92** | 225.60 | **2.9×** *(9.8× vs RW)* | **99.97%–100%** | **11,346 SLL**, `14.1M` nodes‡ |
-| **Alveo U50** *(16 nm 2-SLR)* | `u50_lu32pe` | **0 / 0** | -19.861 *(TD)* | -16.995 | — | **53.59** | 366.08 | **6.8×** | **99.99%** | **5,225 SLL**, `pop = 0` |
-| **Alveo U50 GeoMean (`n=5`)** | — | **0 / 0 (5/5)** | — | — | — | — | — | **5.45× vs. Vivado** | **99.97%–100%** | **Full TD STA + Laguna SLL** |
+| **Alveo U50** *(16 nm 2-SLR)* | `u50_lstm` | **0 / 0** | +4.846 *(TD)* | +5.000 | `+5.202` / `+5.323` | **77.92** | 225.60 | **2.9×** *(9.8× / 9.1×)* | **99.97%–100%** | **11,346 SLL**, `14.1M` nodes‡ |
+| **Alveo U50** *(16 nm 2-SLR)* | `u50_lu32pe` | **0 / 0** | **-19.861** *(TD)* | -16.995 | `-22.182` / `-16.005` | **53.59** | 366.08 | **6.8×** *(3.8× / 3.5×)* | **99.99%** | **5,225 SLL**, `pop = 0` |
+| **Alveo U50 GeoMean (`n=5`)** | — | **0 / 0 (5/5)** | **3/0/2 vs RW** | — | — | — | — | **5.45× Viv · 5.19× RW · 3.88× CU** | **99.97%–100%** | **Full TD STA + Laguna SLL** |
 | **VCU108** *(20 nm US)* | `vcu108_or1200` | **0\* / 0** | **+1.206** *(NTD)* | +2.155 | `+0.500` / `+0.550` | **2.28** | 18.08 | **7.9×** *(10.5× / 14.9×)* | **99.96%** | `20 nm`, `pop = 0` |
 | **VCU108** *(20 nm US)* | `vcu108_bgm` | **0\* / 0** | -9.937 *(NTD)* | +0.470 | `-6.274` / `-5.905` | **23.80** | 48.16 | **2.0×** *(9.1× / 3.4×)* | **99.87%** | `20 nm`, `74.5k` conns |
 | **VCU108** *(20 nm US)* | `vcu108_rocket4_med` | **0\* / 0** | **-5.314** *(NTD)* | +0.755 | `-6.129` / `-3.989` | **65.23** | 247.50 | **3.8×** *(14.5× / 5.0×)* | **99.93%** | `20 nm`, 4-Core RISC-V |
 | **VCU108** *(20 nm US)* | `vcu108_lu32pe` | **0\* / 0** | -42.422 *(NTD)* | -28.897 | — | **57.22** | 528.18 | **9.2×** | **99.96%** | `20 nm`, `576` DSP |
-| **VCU108 GeoMean (`n=4`)** | — | **0\* / 0 (4/4)** | — | — | — | — | — | **4.87× vs. Vivado** | **99.87%–99.96%** | **`vcu108_lstm` upstream RW crash** |
+| **VCU108 GeoMean (`n=4`)** | — | **0\* / 0 (4/4)** | **2/0/1 vs RW** | — | — | — | — | **4.87× Viv · 11.17× RW · 6.32× CU** | **99.87%–99.96%** | **`vcu108_lstm` upstream RW crash** |
 
 > `TD` = timing-driven STA; `NTD` = `--nonTimingDriven` (RapidWright bundles timing tables only for `ultrascaleplus`). On 20 nm UltraScale (`*`), upstream RapidWright `GlobalSignalRouting.routeStaticNet()` leaves `GLOBAL_LOGIC0` partial identically across `RWRoute`, `CUFR`, and `FEMBridge`; all signal nets have `0` errors. ‡On `u50_lstm` (`11,346` competing cross-SLR SLL connections), uniform `nSub=1` left `4,497` Laguna overlaps at round 28; activating `nSub=4` Gauss–Seidel sub-batches + adaptive rounds in `v12` slashes overlaps `41×` down to `109`. Detailed architectural & ablation notes are in [`log/experiments/EXP-002-multi-arch-fem2.md`](log/experiments/EXP-002-multi-arch-fem2.md).
 
