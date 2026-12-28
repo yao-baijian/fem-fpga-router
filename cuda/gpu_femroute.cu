@@ -1168,11 +1168,14 @@ __global__ void gpu_check_active_kernel(
 
 // ------------------------------------------------------------------ Ultra-Fast Flat-Array OpenMP Straggler A* (exact q_iv & sOther!)
 struct CpuAStarScratch {
-    std::vector<int32_t> vis, prev;
-    std::vector<float> g;
-    int32_t seq = 1;
+    std::vector<int32_t> vis, prev, cxVis;
+    std::vector<float> g, cxVal;
+    int32_t seq = 1, cxSeq = 1;
     void init(int N) {
-        if ((int)vis.size() < N) { vis.assign(N, 0); prev.assign(N, -1); g.assign(N, 0.0f); }
+        if ((int)vis.size() < N) {
+            vis.assign(N, 0); prev.assign(N, -1); g.assign(N, 0.0f);
+            cxVis.assign(N, 0); cxVal.assign(N, 0.0f);
+        }
     }
 };
 
@@ -1288,21 +1291,25 @@ static int cpu_fallback_astar(
         for (int i = 0; i < altC; i++) if (P.connAltSinks[altS + i] == v) return true;
         return false;
     };
-    auto connX = [&](int v) -> float {
+    sc.init(P.N);
+    int32_t cxSeq = ++sc.cxSeq;
+    if (cxSeq >= 2000000000) { std::fill(sc.cxVis.begin(), sc.cxVis.end(), 0); cxSeq = sc.cxSeq = 1; }
+    if (fo > 1) {
         int n = pCount[c], base = c * POOL_MAX;
-        float x = 0.0f;
         for (int k = 0; k < n; k++) {
             float pk = pProb[base + k];
             if (pk <= 1e-6f) continue;
             int off = pOff[base + k], len = pLen[base + k];
             int uS = (len >= 2 && pArena[off] == sink && !hasAlt) ? 1 : 0;
             int uE = (len >= 2 && pArena[off] == sink && !hasAlt) ? (len - 1) : len;
-            for (int p = uS; p < uE; p++) if (pArena[off + p] == v) { x += pk; break; }
+            for (int p = uS; p < uE; p++) {
+                int v = pArena[off + p];
+                if (sc.cxVis[v] != cxSeq) { sc.cxVis[v] = cxSeq; sc.cxVal[v] = pk; }
+                else sc.cxVal[v] += pk;
+            }
         }
-        return x;
-    };
-
-    sc.init(P.N);
+    }
+    auto connX = [&](int v) -> float { return (sc.cxVis[v] == cxSeq) ? sc.cxVal[v] : 0.0f; };
     int32_t seq = ++sc.seq;
     if (seq >= 2000000000) { std::fill(sc.vis.begin(), sc.vis.end(), 0); seq = sc.seq = 1; }
 
@@ -1829,6 +1836,13 @@ int main(int argc, char** argv) {
                     }
                     pulledMeanField = true;
                 }
+                if (fbConns.size() > 16) {
+                    std::sort(fbConns.begin(), fbConns.end(), [&](int a, int b) {
+                        int aa = (int)(P.bbXMax[a] - P.bbXMin[a] + 1) * (int)(P.bbYMax[a] - P.bbYMin[a] + 1);
+                        int bb = (int)(P.bbXMax[b] - P.bbXMin[b] + 1) * (int)(P.bbYMax[b] - P.bbYMin[b] + 1);
+                        return aa > bb;
+                    });
+                }
                 totalFallbacks += (long long)fbConns.size();
                 std::vector<std::vector<int32_t>> fbPaths(fbConns.size());
                 std::vector<float> fbDlys(fbConns.size(), 0.0f);
@@ -1896,12 +1910,16 @@ int main(int argc, char** argv) {
     // ---- Main GPU FEM Rounds
     float lambda = par.lambda0;
     int bestOver = over, stall = 0;
+    int crossSlrConns = 0;
+    for (int c = 0; c < P.C; c++) if (P.connSLRFlags[c] != 0) crossSlrConns++;
+    int maxRounds = par.rounds + 16;
     std::vector<int32_t> activeList, batchPriceList;
     activeList.reserve(P.C);
     batchPriceList.reserve(par.maxBatch);
 
-    for (int r = 1; r <= par.rounds; r++) {
-        float frac = par.rounds == 1 ? 1.0f : (float)(r - 1) / (float)(par.rounds - 1);
+    for (int r = 1; r <= maxRounds; r++) {
+        if (r > par.rounds && (over <= 500 || stall >= 3)) break;
+        float frac = par.rounds == 1 ? 1.0f : std::min(1.0f, (float)(r - 1) / (float)(par.rounds - 1));
         float T = par.T0 * std::pow(par.Tend / par.T0, frac);
 
         // Compute dynamic femMinCrit (top critReroutePct %)
@@ -1950,6 +1968,7 @@ int main(int argc, char** argv) {
         int totAct = (int)activeList.size();
         int bSize = std::max(par.minBatch, std::min(par.maxBatch, (totAct + par.batchDiv - 1) / std::max(1, par.batchDiv)));
         int nSub = (totAct <= 1024) ? 4 : ((totAct <= 8192) ? 2 : 1);
+        if (crossSlrConns > 2000 && r >= 4 && over > 500) nSub = std::max(nSub, 4);
         for (int s = 0; s < totAct; s += bSize) {
             int e = std::min(totAct, s + bSize);
             batchPriceList.clear();
@@ -2072,6 +2091,10 @@ int main(int argc, char** argv) {
                 int altS = P.connAltStart[c], altC = P.connAltCount[c];
                 int xMin = P.bbXMin[c] - bbPad, xMax = P.bbXMax[c] + bbPad;
                 int yMin = P.bbYMin[c] - bbPad, yMax = P.bbYMax[c] + bbPad;
+                if (P.maxColX > 0) {
+                    if (xMin < 0) xMin = 0;
+                    if (xMax > P.maxColX) xMax = P.maxColX;
+                }
                 uint8_t sinkType = P.nodeType[sink];
                 int sinkTile = P.tileAddr[sink];
                 int16_t sinkTileX = P.nodeTileX[sink], sinkTileY = P.nodeTileY[sink];

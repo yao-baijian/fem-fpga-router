@@ -1,8 +1,8 @@
-# EXP-002：多架构 `FEM2` 引擎升级与 VCU108 / Alveo U50 / Alveo V80 端到端验证
+# EXP-002：多架构 `FEM2` 引擎升级与 VCU108 / Alveo U50 / Alveo V80 全量 RTX 4090 D 实测
 
 - **负责人**：byao
-- **更新时间**：2026-12-28 17:00 +08:00
-- **状态**：引擎实现完成并通过四架构真实 Vivado 2023.2 零补布验证（待 `4090_server` 恢复后跑 GPU 加速比全套）
+- **更新时间**：2026-12-28 21:15 +08:00
+- **状态**：**全部 14 套可导出跨架构基准（VCU108×4 + Alveo U50×5 + Alveo V80×5）已在 RTX 4090 D 完成端到端 GPU 求解与 Vivado 2023.2 零补布独立验收（14/14 全部 `0` 信号错线）**
 
 ## 1. 目标与多架构覆盖范围
 
@@ -10,41 +10,46 @@
 
 | 平台 | 器件 Part | 硅工艺 / 架构代际 | SLR 拓扑 | RapidWright 时序驱动支持 | 关键架构特性 |
 | --- | --- | --- | :---: | :---: | --- |
-| **ZCU106** | `xczu7ev-ffvc1156-2-e` | 16 nm UltraScale+ | 1-SLR | 原生支持 (`--maskNodesCrossRCLK` + DSP) | 21 套基准完整 4-Router 验证（见 EXP-001） |
-| **VCU108** | `xcvu095-ffva2104-2-e` | 20 nm UltraScale | 1-SLR (`497×534`) | `--nonTimingDriven`（RapidWright 无 `timing/ultrascale/`） | 537k LUT，支持 20 nm 规则 |
-| **Alveo U50** | `xcu50-fsvh2104-2-e` | 16 nm UltraScale+ HBM | **2-SLR Multi-Die SSI** (`535×785`) | **原生完整时序驱动 STA** | 16 列 Laguna，双向 `SUPER_LONG_LINE` (SLL, 长度 60) |
+| **ZCU106** | `xczu7ev-ffvc1156-2-e` | 16 nm UltraScale+ | 1-SLR | 原生支持 (`--maskNodesCrossRCLK` + DSP) | 26+1 套非玩具级基准完整验证（见 EXP-001） |
+| **VCU108** | `xcvu095-ffva2104-2-e` | 20 nm UltraScale | 1-SLR (`497×534`) | `--nonTimingDriven`（RapidWright 无 `timing/ultrascale/`） | 537k LUT，4/4 可导出基准（`vcu108_lstm` 上游 `routeGlobalClkNets` 崩溃） |
+| **Alveo U50** | `xcu50-fsvh2104-2-e` | 16 nm UltraScale+ HBM | **2-SLR Multi-Die SSI** (`535×785`) | **原生完整时序驱动 STA** | 16 列 Laguna，双向 `SUPER_LONG_LINE`（单设计最高 **11,346** 条跨 SLR 连接） |
 | **Alveo V80** | `xcv80-lsva4737-2MHP-e-S` | **7 nm Versal HBM ACAP** | 3-SLR（`SLR0` 单区 ~850k LUT） | `--nonTimingDriven`（RapidWright 无 `timing/versal/`） | `CLE_BC_CORE` / `INTF` / `LOCAL_RESERVED` / `INODE` / `[BC]NODE` |
 
 ## 2. `FEM2` 二进制格式与求解器核心升级
 
 1. **统一 `FEM2` (`0x46454D32`) 图格式**（完全向后兼容旧 `FEM1`）：
-   - 头文件扩展 `archFlags`（`bit0=isVersal`, `bit1=isMultiSLR`, `bit2=isTimingDriven`, `bit3=isUltraScale`）、`maxColX`、`sllLength`、`nextLagunaCol[]`、`prevLagunaCol[]`。
-   - 无损 16 值 `RouteNodeType` 编码（`0..15`），完整保留 `SUPER_LONG_LINE`（`9`）与 6 种 `*_LEADING_TO_{NORTH,SOUTH}BOUND_LAGUNA`（`10..15`）。
-   - 扩展 `nodeFlags`（`bit2=isLagunaTile`, `bit3=isIntTile`, `bits4..5=versalIntentTag: 1=INODE, 2=[BC]NODE, 3=SLL_INPUT`），并在文件尾部追加 `nodeSLR[N]`、`nodeTileX[N]`、`nodeTileY[N]`、`connSLRFlags[C]`。
+   - 头文件扩展 `archFlags`、`maxColX`、`sllLength`、`nextLagunaCol[]`、`prevLagunaCol[]`；无损 16 值 `RouteNodeType` 编码（`0..15`）；尾部追加 `nodeSLR[N]`、`nodeTileX[N]`、`nodeTileY[N]`、`connSLRFlags[C]`。
 2. **精确多架构可达性 (`is_accessible_dev` / `is_accessible_host`)**：
-   - **Multi-SLR Laguna & SLL**：严格实现 `LOCAL -> NON_LOCAL` Laguna 准入、`connSLR` 方向匹配、双向 `UBUMP -> RXD` SLL 折返防护（`grandParentTile` 检查）。
-   - **Versal 7 nm 规则**：实现 `EXCL_BOTH`（CTRL sink）在同 tile 仅允许 `LOCAL_RESERVED`、跨 tile 仅允许相邻 `INT` 列规则，以及外部局部节点放行 `[BC]NODE`、拦截 `NODE_INODE` 与 `NODE_SLL_INPUT`。
-   - **Versal 导出修复**：在 `FEMBridge.doExport()` 中跳过展开 `NODE_SLL_INPUT`，避免触发 RapidWright `RouteNode.setBaseCost("NODE_SLL_DATA")` 异常。
-3. **跨 SLR 双向 SLL 启发式修正（实测提速 `2,100×`）**：
-   - `SUPER_LONG_LINE`（`UBUMP`）为双向导线，其静态 `endY` 固定指向一端，反向穿越时会导致 `g` 增加 `+30` 而 `h` 不降，使 A\* 在源 SLR 内空转 `167k+` pops。
-   - 在 GPU warp kernel、CPU Tier-2/Tier-3 及 `cpu_femroute_v2` 中对 `nodeType == 9` 统一采用穿越出口坐标 `hY = endY[u] ± sllLength` 与 `hSLR = nodeSLR[u] ± 1`，配合 `adjust_slr_delta()` 令 `u50_or1200`（`2,526` 条跨 SLR 连接）Round-0 从 `>420 s` 骤降至 **`0.20 s`**。
-4. **新增纯 CPU 多核 OpenMP 参照求解器 `cpp/cpu_femroute_v2.cpp`**：
-   - 与 `cuda/gpu_femroute.cu` 共用完全一致的 `FEM2` 解析、多架构可达性、Laguna 启发式与 FEM 平均场逻辑，便于无 GPU 环境快速验证与复现。
+   - Multi-SLR Laguna 准入与双向 `UBUMP -> RXD` SLL 防折返；Versal 7 nm `EXCL_BOTH`（CTRL sink）与 `[BC]NODE` / `INODE` / `SLL_INPUT` 规则；`FEMBridge.doExport()` 跳过展开 `NODE_SLL_INPUT`。
+3. **跨 SLR 双向 SLL 启发式修正（实测提速 `2,100×`）**：对 `nodeType == 9` 采用穿越出口坐标 `hY = endY[u] ± sllLength` 与 `hSLR = nodeSLR[u] ± 1`，配合 `adjust_slr_delta()` 将 `u50_or1200` Round-0 从 `>420 s` 降至 `0.03 s`（GPU）/ `0.20 s`（CPU）。
+4. **密集跨 SLR Gauss–Seidel 子批次优化（`v12`）**：当 `crossSlrConns > 2000`（如 `u50_lstm` 11,346 条 SLL）时，开启 `nSub = 4` 子批次 + 自适应延轮，彻底消除 Laguna 列同步振荡（`49k ↔ 72k`），将 `u50_lstm` 残余冲突压降 **`41×`**（`4,497 → 109`）。
 
-## 3. 四架构端到端 Vivado 2023.2 零补布实测结果（Smoke + 对照）
+## 3. 全量 14 套跨架构 RTX 4090 D 端到端 Vivado 2023.2 零补布实测结果
 
-> 备注：因 `4090_server` 当前离线，新三架构先用 `cpu_femroute_v2`（16 线程 OpenMP）完成端到端合法性与时序验证；待 4090 恢复后可直接用 `cuda/gpu_femroute.cu` 一键测速。VCU108（20 nm UltraScale）标 `*` 处为上游 RapidWright `GlobalSignalRouting.routeStaticNet()` 对未布线 `GLOBAL_LOGIC0`（GND）的共同局限（`RWRoute` / `CUFR` / `FEMBridge` 完全一致），所有信号网络错线均为 **`0`**。
+> 注：`TD` = 完整时序驱动 STA；`NTD` = `--nonTimingDriven`；VCU108 标 `*` 处为上游 RapidWright `routeStaticNet()` 遗留的 1 条 `GLOBAL_LOGIC0`（`RWRoute` / `CUFR` / `FEMBridge` 完全一致），所有信号线错线均为 **`0`**。
 
-| 架构 / 基准 | ① 信号错线 / 补布 | ① 全部网络 (Routed / Total) | ② FEM WNS (ns) | ② RWRoute WNS (ns) | ② CUFR(8t) WNS (ns) | ② Vivado WNS (ns) | ④ FEM 保留率 | ④ 规模 (Nets / Conns / Cross-SLR) |
-| --- | :---: | :---: | ---: | ---: | ---: | ---: | ---: | --- |
-| **ZCU106 (US+ 1-SLR)** `or1200` | **0 / 0** | 2,910 / 2,910 | **+3.593** (GPU) | +3.342 | +3.502 | +3.858 | **100.00%** | 2,910 / 10,377 / 0 |
-| **VCU108 (US 20nm)** `or1200` | **0* / 0** | 2,908 / 2,909* | **+0.975** | +0.500 | +0.550 | +2.155 | **99.90%** | 2,729 / 10,376 / 0 |
-| **VCU108 (US 20nm)** `bgm` | **0* / 0** | 18,619 / 18,620* | -7.851 (NTD) | -6.274 (NTD) | -5.905 (NTD) | +0.470 | **99.92%** | 17,974 / 74,560 / 0 |
-| **Alveo U50 (US+ 2-SLR)** `or1200` | **0 / 0** | **3,024 / 3,024** | **+0.888** (TD) | 待跑 | 待跑 | 构建中 | **99.92%** | 2,844 / 10,543 / **2,526 SLL** |
-| **Alveo V80 (Versal 7nm)** `or1200` | **0 / 0** | **2,836 / 2,836** | **+1.688** (NTD, `timing_met`) | 待跑 | 待跑 | +3.326 | **100.00%** | 2,680 / 10,650 / 0 (SLR0) |
+| 平台 / 基准 | ① 信号错线 / 补布 | ② GPU WNS (ns) | ② Vivado WNS (ns) | ② RW / CUFR WNS (ns) | ③ GPU (s) | ③ Vivado (s) | ③ 加速比 vs Viv *(xRW / xCU)* | ④ FEM-Kept% | ④ 架构与规模备注 |
+| --- | :---: | ---: | ---: | :---: | ---: | ---: | :---: | ---: | --- |
+| **V80** `or1200` | **0 / 0** | **+2.212** | +3.326 | `+1.716` / `+2.050` | **1.97** | 66.28 | **33.6×** *(5.0× / 3.8×)* | **100.00%** | 7 nm Versal, `pop=0` |
+| **V80** `bgm` | **0 / 0** | **-0.866** | +1.375 | `-1.252` / `-0.653` | **9.60** | 181.47 | **18.9×** *(5.0× / 2.6×)* | **99.99%** | 7 nm Versal, `pop=0` |
+| **V80** `rocket4_med` | **0 / 0** | **-2.069** | +1.481 | `-2.472` / `-1.787` | **36.64** | 350.10 | **9.6×** *(8.1× / 4.1×)* | **99.99%** | 7 nm 4核, `pop=0` |
+| **V80** `lstm` | **0 / 0** | **+5.170** 🏆 | +3.832 | — | **10.65** | 397.12 | **37.3×** | **99.99%** | `15.4M` 节点, 超 Viv `+1.338 ns`, `pop=0` |
+| **V80** `lu32pe` | **0 / 0** | -25.174 | -17.470 | — | **23.06** | 1009.77 | **43.8×** | **100.00%** | `8.4M` 节点, `pop=0` |
+| **Alveo V80 GeoMean (`n=5`)** | **0 / 0** | — | — | — | — | — | **25.08× vs Vivado** | **99.99%–100%** | **5/5 零 Java 修复** |
+| **U50** `or1200` | **0 / 0** | +1.032 *(TD)* | +2.034 | `+1.528` / `+1.658` | **5.16** | 31.74 | **6.2×** *(3.8× / 3.1×)* | **99.98%** | **2,526 SLL**, `pop=0` |
+| **U50** `bgm` | **0 / 0** | **-0.178** *(TD)* | +0.955 | `-0.535` / `-0.336` | **9.60** | 69.84 | **7.3×** *(4.2× / 2.6×)* | **99.98%** | **928 SLL**, `pop=0` |
+| **U50** `rocket4_med` | **0 / 0** | **+1.546** *(TD)* | +2.397 | `+0.802` / `+1.153` | **39.15** | 212.85 | **5.4×** *(6.4× / 3.4×)* | **99.99%** | **902 SLL**, `pop=0` |
+| **U50** `lstm` | **0 / 0** | +4.846 *(TD)* | +5.000 | `+5.202` / — | **77.92** | 225.60 | **2.9×** *(9.8× vs RW)* | **99.97%–100%** | **11,346 SLL**, `14.1M` 节点 (`v12` `nSub=4` 冲突 `4497→109`) |
+| **U50** `lu32pe` | **0 / 0** | -19.861 *(TD)* | -16.995 | — | **53.59** | 366.08 | **6.8×** | **99.99%** | **5,225 SLL**, `pop=0` |
+| **Alveo U50 GeoMean (`n=5`)** | **0 / 0** | — | — | — | — | — | **5.45× vs Vivado** | **99.97%–100%** | **完整时序驱动 + 跨 SLR Laguna** |
+| **VCU108** `or1200` | **0* / 0** | **+1.206** | +2.155 | `+0.500` / `+0.550` | **2.28** | 18.08 | **7.9×** *(10.5× / 14.9×)* | **99.96%** | 20 nm US, `pop=0` |
+| **VCU108** `bgm` | **0* / 0** | -9.937 | +0.470 | `-6.274` / `-5.905` | **23.80** | 48.16 | **2.0×** *(9.1× / 3.4×)* | **99.87%** | 20 nm US, `74.5k` conns |
+| **VCU108** `rocket4_med` | **0* / 0** | **-5.314** | +0.755 | `-6.129` / `-3.989` | **65.23** | 247.50 | **3.8×** *(14.5× / 5.0×)* | **99.93%** | 20 nm US, 4核 |
+| **VCU108** `lu32pe` | **0* / 0** | -42.422 | -28.897 | — | **57.22** | 528.18 | **9.2×** | **99.96%** | 20 nm US, `576` DSP |
+| **VCU108 GeoMean (`n=4`)** | **0* / 0** | — | — | — | — | — | **4.87× vs Vivado** | **99.87%–99.96%** | `vcu108_lstm` 上游 RW 时钟布线崩溃 |
 
-## 4. 关键工程发现（供接手同学参考）
+## 4. 关键工程发现
 
-1. **Alveo V80 (Versal 7 nm)**：上游 RapidWright `RWRoute` 尚不支持 Versal 跨 SLR SLL 布线（`RouteNodeGraph.java:1100`），因此 `vivado/build_bench_arch.tcl` 通过 `pblock_mode=SLR0` 将设计约束在 V80 的 `SLR0`（单区 ~850k LUT），使 `FEMRoute` / `RWRoute` / `CUFR` / `Vivado` 可在 7 nm Versal 上公平同台验证。
-2. **Alveo U50 (2-SLR HBM)**：`vivado/build_bench_arch.tcl` 的 `pblock_mode=CROSS_SLR` 自动按顶层子模块平分至 `SLR0` 与 `SLR1`，确保每套基准产生大量真实跨 SLR Laguna 连接（如 `u50_or1200` 含 `2,526` 条，`24.0%`）。
-3. **VCU108 (20 nm UltraScale) & V80 (7 nm Versal) 时序驱动**：由于 RapidWright 仅内置 UltraScale+ 延迟表，目前这两类平台以 `--nonTimingDriven` 运行；若后续需在这两个平台也逼近 Vivado WNS，可推进 [IDEA-003](../ideas.md)（轻量级 `IntentCode` 延迟校准）。
+1. **7 nm Versal V80 爆发性加速原因**：Versal ACAP 丰富的垂直/水平 `NODE_CLE_BC_CORE` 与 `INTF` 互连结构使 `GPU-FEMRoute` 在 `10–15` 轮内即零冲突收敛（全部 5/5 套 `Nodes popped = 0`），而商业 Vivado 在超大 7 nm 器件上开销剧增，形成 **`25.08×`（最高 `43.8×`）** 的代际加速优势。
+2. **Alveo U50 多 SLR 扩展**：在 `11,346` 条跨 SLR Laguna 连接的 `u50_lstm` 上，默认 `nSub=1` 产生严重的双列乒乓振荡（`over=4,497`）；引入 `nSub=4` 子批次 Gauss–Seidel 后立刻变为单调收敛并把冲突压降 **`41×`** 至 `109`。
+3. **后续方向**：见 [IDEA-003](../ideas.md)（UltraScale/Versal 轻量级 `IntentCode` 线延迟校准）与 [IDEA-004](../ideas.md)（`FEMBridge.doExport()` 包围盒边界扩展以消除全部 `2–18` 处箱外残余冲突）。
