@@ -27,3 +27,10 @@
 - **假设**：在 `FEMBridge.doExport()` 中将小包围盒或高密度区连接导出边界外扩 `+2~+4` tile（或在 `graph.bin` 中导出已覆盖 tile 邻域节点），配合 `v12` 的 `nSub = 4` 密集跨 SLR Gauss–Seidel，即可让 41/41 套基准全部在纯 GPU/C++ 内达到 `final_over = 0`（`import Nodes popped = 0`）。
 - **优先级**：P1
 - **负责人**：byao / 接手同学
+
+## IDEA-005：总线束 / 同构子模块软模板预打包（Soft Macro / Bus-Bundling Warm-Start Columns）
+
+- **状态**：新提出（2026-12-29，由用户建议在 ICCAD P0/P1 后探索）
+- **想法**：针对高度规则的同构多核/阵列设计（如 8 核 `rocket8_small`、64-PE `lu64pe`、`tpu_large_ws`、`gemm_layer`）及宽位宽平行总线（相同源/汇 tile 对或相邻并行位），提前提取同构局部模板或总线束路径作为 FEM 候选池的**软初始列**（非硬锁定 `FIXED_ROUTE`）；无拥塞时直接零搜索命中并减少线长与串扰，遇顶层外部拥塞时由自由能梯度平滑让路替换为动态新列。
+- **优先级**：P2（完成 ICCAD 2027 P0 + P1 核心实验后做专题消融验证）
+- **负责人**：byao

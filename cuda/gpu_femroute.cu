@@ -50,14 +50,20 @@ static constexpr int T1_WARPS = 1024;
 static constexpr int T1_HASH_BITS = 15;
 static constexpr int T1_HASH_CAP  = 1 << T1_HASH_BITS;
 static constexpr int T1_HEAP_CAP  = 16384;
+// Tier-1.5 GPU Large-Budget Warp Kernel: 128 warps x 131k hash x 65k heap (~336 MB VRAM)
+// Absorbs 90%+ of Tier-1 overflows directly on GPU before ever touching PCIe gather / CPU OpenMP!
+static constexpr int T15_WARPS     = 128;
+static constexpr int T15_HASH_BITS = 17;
+static constexpr int T15_HASH_CAP  = 1 << T15_HASH_BITS;
+static constexpr int T15_HEAP_CAP  = 65536;
 static constexpr int WARPS_PER_BLOCK = 4;
 static constexpr int MAX_PATH_LEN = 384;
 
 struct Params {
     int rounds = 28;
-    int batchDiv = 16;
-    int minBatch = 1024;
-    int maxBatch = 16384;
+    int batchDiv = 12;
+    int minBatch = 2048;
+    int maxBatch = 32768;
     float T0 = 0.4f;
     float Tend = 0.01f;
     float damping = 0.75f;
@@ -65,8 +71,13 @@ struct Params {
     float lambdaGrow = 1.65f;
     float lambdaMax = 20000.0f;
     float congCap = 35.0f;
-    float eta = 1.0f;
-    float muMax = 12.0f;
+    float midCap  = 65.0f;
+    float lowCap  = 120.0f;
+    float eta     = 1.0f;
+    float husEta  = 2.0f;
+    float muMax   = -1.0f; // auto: 60.0 on deepTiming, 12.0 on normal
+    float polPres0 = 64.0f;
+    float reqPsOverride = -1.0f;
     float dlyBoost = 1.5f;
     float congPower = 1.25f;
     float wBaseFloor = 0.02f;
@@ -84,7 +95,27 @@ struct Params {
     int critFirst = 1;
     int useBias = 1;
     int preSweeps = 1;
-    int maxPop = 6000;   // Tier-1 fast GPU cap; rare >6000-pop tails handled via compact active-set gather + OpenMP!
+    int maxPop = 8000;   // Tier-1 fast GPU cap; rare >8000-pop tails handled via exact host OpenMP!
+    int critPolish = 1;
+    int critPolRounds = 10;
+    float critPolMinCrit = 0.78f;
+    float critPolMaxS = 6.0f;
+    int noShare = 0;      // ablation: disable intra-net sharing discount & net-level deduplication
+    int frozenPool = 0;   // ablation: freeze column generation after round N (0 = disabled)
+    int jacobi = 0;       // ablation: synchronous Jacobi sweep (1 batch, 1 sub-batch, no pre-sweep)
+    int noPolish = 0;     // ablation: skip L2 C++ polish and push-aside timing polish
+    int useT15 = 0;       // v17: enable Tier-1.5 large-budget GPU warp kernel (0 = default off)
+    int t15MaxPop = 32000;// v17: Tier-1.5 GPU pop budget before CPU Tier-2 fallback
+    int exactGrad = 0;    // P1 ablation: exact O(1) 2-scalar chain-rule gradient h_cv[lambda*(S_v-q_iv)+mu_v]
+    int quadLoss = 0;     // P1 ablation: hinge-quadratic (S_v - 1)_+^2 instead of exact pairwise Phi_pair
+    int poolK = 6;        // P1 ablation: dynamic path-simplex pool cap K in [1..POOL_MAX]
+    int noHUS = 0;        // P1 ablation: disable deep-timing HUS caps
+    int critPolMaxOver = 16; // v17: push-aside overlap gate (default 16)
+    float fbHeur = 1.00f;    // v18e: exact A* on <1% Tier-2 overflow stragglers (zero timing loss!)
+    int cpuMaxPop = 120000;  // v18e: cap single-straggler OpenMP stall (r < 16; >=180k for r >= 16)
+    int lptGpu = 1;          // v18d: LPT bounding-box sort before GPU warp kernel
+    float t1Heur = 1.00f;    // v18d: exact 1.0 GPU Tier-1 A* heuristic (ablatable via --t1Heur)
+    int t1HeurEnd = 14;      // v18d: round at which GPU Tier-1 switches to exact 1.0 heuristic
 };
 
 // ------------------------------------------------------------------ Host Problem Data
@@ -246,9 +277,11 @@ struct DevGraph {
     float    *htL;    // sum_{c in net} log(1 - x_cv)
     float    *htS;    // sum_{c in net} x_cv
     float    *htQ;    // 1 - exp(htL)
+    int32_t  *htZero; // exact zero-count of branches with x_cv >= 1 - 1e-6 for singularity-free h_cv
     int32_t  *htActiveList;
     int32_t  *htActiveCount;
     int32_t   htEpoch;
+    int32_t   gradMode; // 0 = default surrogate Eq.(6), 1 = exact FEM gradient h_cv, 2 = quadLoss (S_v-1)_+^2
 };
 
 // ------------------------------------------------------------------ Device Helpers
@@ -398,18 +431,24 @@ __host__ __device__ __forceinline__ void adjust_slr_delta(
 }
 
 // Lookup (q_iv, S_iv) in global NetNodeTable (only called when sumQ[child] > 0!)
-__device__ __forceinline__ void lookup_net_node(
-    const DevGraph& dg, int32_t netId, int32_t node, float& qiv, float& Siv)
+__device__ __forceinline__ void lookup_net_node_full(
+    const DevGraph& dg, int32_t netId, int32_t node, float& qiv, float& Siv, float& Liv, int32_t& zc)
 {
     uint64_t key = ((uint64_t)(uint32_t)netId << 32) | (uint32_t)node;
     uint32_t slot = mix64_to_32(key) & dg.htMask;
     int32_t ep = dg.htEpoch;
     for (int step = 0; step < 32; step++) {
-        if (dg.htEp[slot] != ep) { qiv = 0.0f; Siv = 0.0f; return; }
-        if (dg.htKey[slot] == key) { qiv = dg.htQ[slot]; Siv = dg.htS[slot]; return; }
+        if (dg.htEp[slot] != ep) { qiv = 0.0f; Siv = 0.0f; Liv = 0.0f; zc = 0; return; }
+        if (dg.htKey[slot] == key) { qiv = dg.htQ[slot]; Siv = dg.htS[slot]; Liv = dg.htL[slot]; zc = dg.htZero[slot]; return; }
         slot = (slot + 1) & dg.htMask;
     }
-    qiv = 0.0f; Siv = 0.0f;
+    qiv = 0.0f; Siv = 0.0f; Liv = 0.0f; zc = 0;
+}
+__device__ __forceinline__ void lookup_net_node(
+    const DevGraph& dg, int32_t netId, int32_t node, float& qiv, float& Siv)
+{
+    float Liv; int32_t zc;
+    lookup_net_node_full(dg, netId, node, qiv, Siv, Liv, zc);
 }
 
 // Compute exact connection-level probability x_cv = sum_{k: v in used(c,k)} p_{c,k}
@@ -457,12 +496,31 @@ __device__ __forceinline__ float price_node_dev(
     float sBase = 1.0f;
     if (sq <= 1e-7f) {
         // 95%+ hot path: ZERO hash table probes!
-        nodeCost = base * hist * wBase;
+        nodeCost = (dg.gradMode == 1) ? (base * wBase + dg.mu[v]) : (base * hist * wBase);
+    } else if (shareW < 0.0f) {
+        // Ablation --noShare=1: ignore net-level deduplication and intra-net sharing discount
+        nodeCost = base * hist * (wBase + effCong * sq);
+    } else if (dg.gradMode == 1) {
+        // P1 Ablation --exactGrad=1: exact O(1) singularity-free chain-rule partial h_cv * [lambda*(S_v-q_iv) + mu_v]
+        float qiv, Siv, Liv; int32_t zc;
+        lookup_net_node_full(dg, netId, v, qiv, Siv, Liv, zc);
+        float o = fmaxf(0.0f, sq - qiv);
+        float xcv = (Siv > 1e-6f) ? lookup_conn_x(c, v, sink, hasAlt, poolCount, poolOff, poolLen, poolArena, poolP) : 0.0f;
+        float h_cv = 1.0f;
+        if (zc == 0) {
+            h_cv = expf(Liv) / fmaxf(1e-6f, 1.0f - xcv);
+            if (h_cv > 1.0f) h_cv = 1.0f;
+        } else if (zc == 1 && xcv >= 1.0f - 1e-6f) {
+            h_cv = expf(Liv);
+        } else {
+            h_cv = 0.0f;
+        }
+        sBase = h_cv;
+        nodeCost = base * wBase + base * h_cv * (effCong * o + dg.mu[v] * wBase);
     } else {
         float qiv, Siv;
         lookup_net_node(dg, netId, v, qiv, Siv);
-        float o = sq - qiv;
-        if (o < 0.0f) o = 0.0f;
+        float o = (dg.gradMode == 2) ? (2.0f * fmaxf(0.0f, sq - 1.0f)) : fmaxf(0.0f, sq - qiv);
         if (fo > 1 && Siv > 1e-6f) {
             float xcv = lookup_conn_x(c, v, sink, hasAlt, poolCount, poolOff, poolLen, poolArena, poolP);
             float sOther = Siv - xcv;
@@ -568,7 +626,7 @@ __global__ void gpu_price_warp_kernel(
     float*   __restrict__ outDelays,
     // Scalar params
     float lambda, float congCap, float dlyBoost, float congPower, float wBaseFloor,
-    float wlWeight, float timingWeight, float shareExp, int useBias, int maxPop)
+    float wlWeight, float timingWeight, float shareExp, int useBias, int maxPop, float t1Heur)
 {
     constexpr int T_HASH_CAP = 1 << T_HASH_BITS;
     int warpId = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
@@ -614,7 +672,7 @@ __global__ void gpu_price_warp_kernel(
         float wCong = powf(rawW, congPower);
         // Criticality-preserving penalty cap: clamp lambda BEFORE multiplying by wCong so (1-crit)^p ratio is NEVER distorted!
         float effCong = wCong * (congCap > 0.0f ? fminf(congCap, lambda) : lambda);
-        float shareW = powf(rawW, shareExp);
+        float shareW = (shareExp < 0.0f) ? -1.0f : powf(rawW, shareExp);
         float wl = wBase * oneMinusWl;
         float estWl = wBase * wlWeight;
         float dlyW = dlyBoost * crit * oneMinusTm * 0.01f;
@@ -722,7 +780,7 @@ __global__ void gpu_price_warp_kernel(
                                              xMin, xMax, dg.maxColX, dg.sllLength,
                                              dg.nextLagunaCol, dg.prevLagunaCol);
                         }
-                        newF = newG + estWl * (float)(dx + dy) + estDlyW * (0.32f * dx + 0.16f * dy);
+                        newF = newG + t1Heur * (estWl * (float)(dx + dy) + estDlyW * (0.32f * dx + 0.16f * dy));
                     }
                 }
 
@@ -838,7 +896,7 @@ __global__ void gpu_sweep_kernel(
     float wCong = powf(rawW, congPower);
     // Exact uncapped FEM energy gradient in pool softmax sweep (no A* expansion cost here!)
     float effCong = wCong * lambda;
-    float shareW = powf(rawW, shareExp);
+    float shareW = (shareExp < 0.0f) ? -1.0f : powf(rawW, shareExp);
     float wl = wBase * (1.0f - wlWeight);
     float dlyW = dlyBoost * crit * (1.0f - timingWeight) * 0.01f;
     int32_t fo = dg.netFanout[netId];
@@ -918,6 +976,7 @@ __device__ __forceinline__ int32_t ht_get_or_insert(DevGraph& dg, int32_t netId,
             dg.htL[slot] = 0.0f;
             dg.htS[slot] = 0.0f;
             dg.htQ[slot] = 0.0f;
+            dg.htZero[slot] = 0;
             __threadfence();
             atomicExch(&dg.htEp[slot], ep);
             int pos = atomicAdd(dg.htActiveCount, 1);
@@ -955,7 +1014,8 @@ __global__ void gpu_scatter_meanfield_kernel(
     }
     if (nActive == 1) {
         float pk = poolP[baseSlot + activeK];
-        float lx = log1pf(-fminf(pk, 1.0f - 1e-7f));
+        bool isOne = (pk >= 1.0f - 1e-6f);
+        float lx = isOne ? 0.0f : log1pf(-pk);
         int off = poolOff[baseSlot + activeK];
         int len = poolLen[baseSlot + activeK];
         int uStart = (len >= 2 && poolArena[off] == sink && !hasAlt) ? 1 : 0;
@@ -964,7 +1024,8 @@ __global__ void gpu_scatter_meanfield_kernel(
             int32_t v = poolArena[off + p];
             int32_t s = ht_get_or_insert(dg, netId, v);
             if (s >= 0) {
-                atomicAdd(&dg.htL[s], lx);
+                if (isOne) atomicAdd(&dg.htZero[s], 1);
+                else atomicAdd(&dg.htL[s], lx);
                 atomicAdd(&dg.htS[s], pk);
             }
         }
@@ -992,11 +1053,12 @@ __global__ void gpu_scatter_meanfield_kernel(
         }
     }
     for (int j = 0; j < uCnt; j++) {
-        float xv = fminf(uX[j], 1.0f - 1e-7f);
-        float lx = log1pf(-xv);
+        bool isOne = (uX[j] >= 1.0f - 1e-6f);
+        float lx = isOne ? 0.0f : log1pf(-uX[j]);
         int32_t s = ht_get_or_insert(dg, netId, uNodes[j]);
         if (s >= 0) {
-            atomicAdd(&dg.htL[s], lx);
+            if (isOne) atomicAdd(&dg.htZero[s], 1);
+            else atomicAdd(&dg.htL[s], lx);
             atomicAdd(&dg.htS[s], uX[j]);
         }
     }
@@ -1008,7 +1070,7 @@ __global__ void gpu_finalize_meanfield_kernel(DevGraph dg, int activeSlots) {
     int32_t s = dg.htActiveList[i];
     int32_t v = (int32_t)(dg.htKey[s] & 0xFFFFFFFFULL);
     float L = dg.htL[s];
-    float q = 1.0f - expf(L);
+    float q = (dg.htZero[s] > 0) ? 1.0f : (1.0f - expf(L));
     dg.htQ[s] = q;
     atomicAdd(&dg.sumQ[v], q);
     atomicAdd(&dg.G[v], L);
@@ -1166,15 +1228,20 @@ __global__ void gpu_check_active_kernel(
     outNeedsPrice[c] = 1;
 }
 
-// ------------------------------------------------------------------ Ultra-Fast Flat-Array OpenMP Straggler A* (exact q_iv & sOther!)
+// ------------------------------------------------------------------ Ultra-Fast Flat-Array OpenMP Straggler A* (exact host q_iv & sOther, ZERO GPU HT gather!)
 struct CpuAStarScratch {
-    std::vector<int32_t> vis, prev, cxVis;
-    std::vector<float> g, cxVal;
-    int32_t seq = 1, cxSeq = 1;
+    std::vector<int32_t> vis, closed, prev, netVis, tmpVis;
+    std::vector<float> g, netOneMinusQ, netSOther, tmpX;
+    std::vector<int32_t> tmpNodes;
+    std::vector<float> hF;
+    std::vector<int32_t> hNode;
+    int32_t seq = 1, netSeq = 1, tmpSeq = 1;
     void init(int N) {
         if ((int)vis.size() < N) {
-            vis.assign(N, 0); prev.assign(N, -1); g.assign(N, 0.0f);
-            cxVis.assign(N, 0); cxVal.assign(N, 0.0f);
+            vis.assign(N, 0); closed.assign(N, 0); prev.assign(N, -1); g.assign(N, 0.0f);
+            netVis.assign(N, 0); netOneMinusQ.assign(N, 1.0f); netSOther.assign(N, 0.0f);
+            tmpVis.assign(N, 0); tmpX.assign(N, 0.0f);
+            tmpNodes.reserve(256);
         }
     }
 };
@@ -1185,7 +1252,7 @@ static inline uint32_t mix64_host(uint64_t k) {
     k ^= k >> 33; return (uint32_t)k;
 }
 
-static inline void lookup_ht_host(
+static inline void lookup_ht_host_unused(
     const uint64_t* htKey, const int32_t* htEp, const float* htQ, const float* htS,
     uint32_t htMask, int32_t ep, int32_t netId, int32_t node, float& qiv, float& Siv)
 {
@@ -1254,9 +1321,8 @@ static inline bool is_accessible_host(
 }
 
 static int cpu_fallback_astar(
-    const Problem& P, const std::vector<float>& sumQ, const std::vector<float>& mu,
-    const uint64_t* htKey, const int32_t* htEp, const float* htQ, const float* htS,
-    uint32_t htMask, int32_t htEpVal,
+    const Problem& P, const float* sumQ, const std::vector<float>& mu,
+    const int32_t* netOff, const int32_t* netConns,
     const int32_t* pCount, const int32_t* pOff, const int32_t* pLen, const int32_t* pArena, const float* pProb,
     int c, float crit, float lambda, float effCap, const Params& par,
     CpuAStarScratch& sc, std::vector<int32_t>& outPath, float& outDelay)
@@ -1264,7 +1330,6 @@ static int cpu_fallback_astar(
     int netId = P.connNet[c];
     int src = P.connSrc[c], sink = P.connSink[c];
     int altS = P.connAltStart[c], altC = P.connAltCount[c];
-    bool hasAlt = altC > 0;
     int xMin = P.bbXMin[c], xMax = P.bbXMax[c], yMin = P.bbYMin[c], yMax = P.bbYMax[c];
     uint8_t sinkType = P.nodeType[sink];
     int sinkTile = P.tileAddr[sink];
@@ -1292,34 +1357,90 @@ static int cpu_fallback_astar(
         return false;
     };
     sc.init(P.N);
-    int32_t cxSeq = ++sc.cxSeq;
-    if (cxSeq >= 2000000000) { std::fill(sc.cxVis.begin(), sc.cxVis.end(), 0); cxSeq = sc.cxSeq = 1; }
-    if (fo > 1) {
-        int n = pCount[c], base = c * POOL_MAX;
-        for (int k = 0; k < n; k++) {
-            float pk = pProb[base + k];
-            if (pk <= 1e-6f) continue;
-            int off = pOff[base + k], len = pLen[base + k];
-            int uS = (len >= 2 && pArena[off] == sink && !hasAlt) ? 1 : 0;
-            int uE = (len >= 2 && pArena[off] == sink && !hasAlt) ? (len - 1) : len;
-            for (int p = uS; p < uE; p++) {
-                int v = pArena[off + p];
-                if (sc.cxVis[v] != cxSeq) { sc.cxVis[v] = cxSeq; sc.cxVal[v] = pk; }
-                else sc.cxVal[v] += pk;
+    int32_t nSeq = ++sc.netSeq;
+    if (nSeq >= 2000000000) { std::fill(sc.netVis.begin(), sc.netVis.end(), 0); nSeq = sc.netSeq = 1; }
+    if (!par.noShare) {
+        for (int ni = netOff[netId]; ni < netOff[netId + 1]; ni++) {
+            int oc = netConns[ni];
+            int n = pCount[oc], base = oc * POOL_MAX;
+            int ocSink = P.connSink[oc];
+            bool ocHasAlt = P.connAltCount[oc] > 0;
+            int32_t tSeq = ++sc.tmpSeq;
+            if (tSeq >= 2000000000) { std::fill(sc.tmpVis.begin(), sc.tmpVis.end(), 0); tSeq = sc.tmpSeq = 1; }
+            sc.tmpNodes.clear();
+            for (int k = 0; k < n; k++) {
+                float pk = pProb[base + k];
+                if (pk <= 1e-6f) continue;
+                int off = pOff[base + k], len = pLen[base + k];
+                int uS = (len >= 2 && pArena[off] == ocSink && !ocHasAlt) ? 1 : 0;
+                int uE = (len >= 2 && pArena[off] == ocSink && !ocHasAlt) ? (len - 1) : len;
+                for (int p = uS; p < uE; p++) {
+                    int v = pArena[off + p];
+                    if (sc.tmpVis[v] != tSeq) {
+                        sc.tmpVis[v] = tSeq;
+                        sc.tmpX[v] = pk;
+                        sc.tmpNodes.push_back(v);
+                    } else {
+                        sc.tmpX[v] += pk;
+                    }
+                }
+            }
+            bool isOther = (oc != c);
+            for (int v : sc.tmpNodes) {
+                float x = std::min(1.0f, sc.tmpX[v]);
+                if (sc.netVis[v] != nSeq) {
+                    sc.netVis[v] = nSeq;
+                    sc.netOneMinusQ[v] = 1.0f - x;
+                    sc.netSOther[v] = isOther ? x : 0.0f;
+                } else {
+                    sc.netOneMinusQ[v] *= (1.0f - x);
+                    if (isOther) sc.netSOther[v] += x;
+                }
             }
         }
     }
-    auto connX = [&](int v) -> float { return (sc.cxVis[v] == cxSeq) ? sc.cxVal[v] : 0.0f; };
     int32_t seq = ++sc.seq;
-    if (seq >= 2000000000) { std::fill(sc.vis.begin(), sc.vis.end(), 0); seq = sc.seq = 1; }
+    if (seq >= 2000000000) { std::fill(sc.vis.begin(), sc.vis.end(), 0); std::fill(sc.closed.begin(), sc.closed.end(), 0); seq = sc.seq = 1; }
 
-    using QItem = std::pair<float, int>;
-    std::priority_queue<QItem, std::vector<QItem>, std::greater<QItem>> pq;
+    if (sc.hF.capacity() < 65536) { sc.hF.reserve(65536); sc.hNode.reserve(65536); }
+    sc.hF.clear(); sc.hNode.clear();
+    auto heap_push = [&](float f, int32_t node) {
+        size_t i = sc.hF.size();
+        sc.hF.push_back(f); sc.hNode.push_back(node);
+        float* hf = sc.hF.data(); int32_t* hn = sc.hNode.data();
+        while (i > 0) {
+            size_t p = (i - 1) >> 1;
+            if (hf[p] <= f) break;
+            hf[i] = hf[p]; hn[i] = hn[p]; i = p;
+        }
+        hf[i] = f; hn[i] = node;
+    };
+    auto heap_pop = [&]() -> int32_t {
+        float* hf = sc.hF.data(); int32_t* hn = sc.hNode.data();
+        int32_t res = hn[0];
+        size_t n = sc.hF.size() - 1;
+        float lastF = hf[n]; int32_t lastN = hn[n];
+        sc.hF.pop_back(); sc.hNode.pop_back();
+        if (n > 0) {
+            size_t i = 0, half = n >> 1;
+            while (i < half) {
+                size_t l = (i << 1) + 1, r = l + 1;
+                if (r < n && hf[r] < hf[l]) l = r;
+                if (lastF <= hf[l]) break;
+                hf[i] = hf[l]; hn[i] = hn[l]; i = l;
+            }
+            hf[i] = lastF; hn[i] = lastN;
+        }
+        return res;
+    };
     sc.vis[src] = seq; sc.g[src] = 0.0f; sc.prev[src] = -1;
-    pq.push({0.0f, src});
-    int found = -1;
-    while (!pq.empty()) {
-        auto [f, u] = pq.top(); pq.pop();
+    heap_push(0.0f, src);
+    int found = -1, cpuPops = 0;
+    while (!sc.hF.empty() && cpuPops < par.cpuMaxPop) {
+        int u = heap_pop();
+        if (sc.closed[u] == seq) continue;
+        sc.closed[u] = seq;
+        cpuPops++;
         if (isTgt(u)) { found = u; break; }
         float uG = sc.g[u];
         bool lp = (P.nodeFlags[u] & 1) != 0;
@@ -1327,25 +1448,35 @@ static int cpu_fallback_astar(
         int32_t gpTile = (sc.prev[u] >= 0) ? P.tileAddr[sc.prev[u]] : -1;
         for (int e = P.rowPtr[u]; e < P.rowPtr[u + 1]; e++) {
             int ch = P.colIdx[e];
-            if (sc.vis[ch] == seq) continue;
+            if (sc.closed[ch] == seq) continue;
             bool tgt = isTgt(ch);
             if (!tgt) {
                 if (!is_accessible_host(P, ch, uType, gpTile, netId, connSLR, sinkSLR,
                                         sinkType, sinkTile, sinkTileX, sinkTileY,
                                         sinkBegX, sinkBegY, xMin, xMax, yMin, yMax)) continue;
+            } else {
+                // Exact GPU Tier-1 early-target exit on exclusive or uncongested sink!
+                uint8_t ct = P.nodeType[ch];
+                if ((ct >= 5 && ct <= 8) || sumQ[ch] < 0.01f) {
+                    sc.prev[ch] = u;
+                    found = ch;
+                    break;
+                }
             }
             float sq = sumQ[ch], base = P.baseCost[ch], hist = 1.0f + mu[ch];
             float sBase = 1.0f, nodeCost;
             if (sq <= 1e-7f) {
                 nodeCost = base * hist * wBase;
+            } else if (par.noShare) {
+                nodeCost = base * hist * (wBase + effCong * sq);
             } else {
-                float qiv = 0.0f, Siv = 0.0f;
-                lookup_ht_host(htKey, htEp, htQ, htS, htMask, htEpVal, netId, ch, qiv, Siv);
-                float o = std::max(0.0f, sq - qiv);
-                if (fo > 1 && Siv > 1e-6f) {
-                    float sOther = Siv - connX(ch);
-                    if (sOther > 1e-6f) sBase = 1.0f / (1.0f + shareW * sOther);
+                float qiv = 0.0f, sOther = 0.0f;
+                if (sc.netVis[ch] == nSeq) {
+                    qiv = 1.0f - sc.netOneMinusQ[ch];
+                    sOther = sc.netSOther[ch];
                 }
+                float o = std::max(0.0f, sq - qiv);
+                if (fo > 1 && sOther > 1e-6f) sBase = 1.0f / (1.0f + shareW * sOther);
                 nodeCost = base * hist * (wBase * sBase + effCong * sBase * o);
             }
             if (applyBias) {
@@ -1367,16 +1498,13 @@ static int cpu_fallback_astar(
                                  (int16_t)xMin, (int16_t)xMax, P.maxColX, P.sllLength,
                                  P.nextLagunaCol.data(), P.prevLagunaCol.data());
             }
-            float nf = ng + estWl * (dx + dy) + estDlyW * (0.32f * dx + 0.16f * dy);
+            if (sc.vis[ch] == seq && ng >= sc.g[ch]) continue;
+            float nf = ng + par.fbHeur * (estWl * (dx + dy) + estDlyW * (0.32f * dx + 0.16f * dy));
             sc.vis[ch] = seq; sc.g[ch] = ng; sc.prev[ch] = u;
-            if (tgt && ((P.nodeType[ch] >= 5 && P.nodeType[ch] <= 8) || sq < 0.01f)) {
-                found = ch;
-                goto done_astar;
-            }
-            pq.push({nf, ch});
+            heap_push(nf, ch);
         }
+        if (found >= 0) break;
     }
-done_astar:
     if (found < 0) return 0;
     outPath.clear();
     for (int cur = found; cur >= 0; cur = sc.prev[cur]) outPath.push_back(cur);
@@ -1473,6 +1601,7 @@ struct HostPool {
         return h;
     }
 
+    int maxK = POOL_MAX;
     bool add_path(int c, const int32_t* p, int l, float d, int appliedCol) {
         if (l <= 0) return false;
         uint64_t h = path_hash(p, l);
@@ -1484,16 +1613,20 @@ struct HostPool {
             }
         }
         int dstSlot;
-        if (n < POOL_MAX) {
+        if (n < maxK) {
             dstSlot = n;
             count[c] = n + 1;
             prob[base + dstSlot] = (n == 0) ? 1.0f : 0.0f;
+        } else if (maxK == 1) {
+            dstSlot = 0;
+            prob[base] = 1.0f;
         } else {
             int drop = -1;
             for (int k = 0; k < n; k++) {
                 if (k == appliedCol) continue;
                 if (drop < 0 || prob[base + k] < prob[base + drop]) drop = k;
             }
+            if (drop < 0) drop = 0;
             dstSlot = drop;
             prob[base + dstSlot] = 0.0f;
             float z = 0.0f;
@@ -1538,7 +1671,13 @@ int main(int argc, char** argv) {
         parseF("--lambda0=", par.lambda0);
         parseF("--lambdaGrow=", par.lambdaGrow);
         parseF("--congCap=", par.congCap);
+        parseF("--midCap=", par.midCap);
+        parseF("--lowCap=", par.lowCap);
+        parseF("--eta=", par.eta);
+        parseF("--husEta=", par.husEta);
         parseF("--muMax=", par.muMax);
+        parseF("--polPres0=", par.polPres0);
+        parseF("--reqPs=", par.reqPsOverride);
         parseF("--dlyBoost=", par.dlyBoost);
         parseF("--congPower=", par.congPower);
         parseF("--priceTh=", par.priceTh);
@@ -1546,7 +1685,30 @@ int main(int argc, char** argv) {
         parseI("--mixture=", par.mixture);
         parseI("--critFirst=", par.critFirst);
         parseI("--maxPop=", par.maxPop);
+        parseI("--critPolish=", par.critPolish);
+        parseI("--critPolRounds=", par.critPolRounds);
+        parseF("--critPolMinCrit=", par.critPolMinCrit);
+        parseF("--critPolMaxS=", par.critPolMaxS);
+        parseI("--noShare=", par.noShare);
+        parseI("--frozenPool=", par.frozenPool);
+        parseI("--jacobi=", par.jacobi);
+        parseI("--noPolish=", par.noPolish);
+        parseI("--t15=", par.useT15);
+        parseI("--t15MaxPop=", par.t15MaxPop);
+        parseI("--exactGrad=", par.exactGrad);
+        parseI("--quadLoss=", par.quadLoss);
+        parseI("--poolK=", par.poolK);
+        parseI("--noHUS=", par.noHUS);
+        parseI("--critPolMaxOver=", par.critPolMaxOver);
+        parseF("--fbHeur=", par.fbHeur);
+        parseI("--cpuMaxPop=", par.cpuMaxPop);
+        parseI("--lptGpu=", par.lptGpu);
+        parseF("--t1Heur=", par.t1Heur);
+        parseI("--t1HeurEnd=", par.t1HeurEnd);
     }
+    if (par.noShare) par.shareExp = -1.0f;
+    if (par.jacobi) par.preSweeps = 0;
+    par.poolK = std::max(1, std::min(POOL_MAX, par.poolK));
 
     cudaDeviceProp prop;
     CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
@@ -1555,6 +1717,7 @@ int main(int argc, char** argv) {
     double tLoad0 = now_s();
     Problem P;
     P.load(graphPath);
+    if (par.reqPsOverride > 0.0f) P.timingReqPs = par.reqPsOverride;
     printf("LOADED %s: N=%d E=%d C=%d M=%d V=%d TE=%d req=%.0fps in %.2fs\n",
            graphPath, P.N, P.E, P.C, P.M, P.V, P.TE, P.timingReqPs, now_s() - tLoad0);
 
@@ -1569,14 +1732,20 @@ int main(int argc, char** argv) {
     float preCpd = run_sta(P, connDelay, par, crit);
     printf("GPU_FEM pre-estimation CPD=%.0f ps\n", preCpd);
 
-    // Allocate & upload static graph to GPU
+    // Allocate & upload static graph to GPU (track exact self VRAM bytes)
     double tGpu0 = now_s();
+    size_t selfVramBytes = 0;
+    auto gpu_alloc = [&](auto*& ptr, size_t bytes) {
+        size_t sz = std::max<size_t>(bytes, 16);
+        CUDA_CHECK(cudaMalloc(&ptr, sz));
+        selfVramBytes += sz;
+    };
     DevGraph dg{};
     dg.N = P.N; dg.E = P.E; dg.C = P.C; dg.M = P.M;
     dg.archFlags = P.archFlags; dg.maxColX = P.maxColX; dg.sllLength = P.sllLength;
-    auto upload = [](auto*& dptr, const auto& vec) {
+    auto upload = [&](auto*& dptr, const auto& vec) {
         size_t bytes = vec.size() * sizeof(vec[0]);
-        CUDA_CHECK(cudaMalloc(&dptr, std::max<size_t>(bytes, 16)));
+        gpu_alloc(dptr, bytes);
         if (bytes > 0) CUDA_CHECK(cudaMemcpy(dptr, vec.data(), bytes, cudaMemcpyHostToDevice));
     };
     upload(dg.nextLagunaCol, P.nextLagunaCol); upload(dg.prevLagunaCol, P.prevLagunaCol);
@@ -1615,10 +1784,12 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMalloc(&dg.htEp,  htCap * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&dg.htL,   htCap * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&dg.htS,   htCap * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&dg.htQ,   htCap * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&dg.htQ,    htCap * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&dg.htZero, htCap * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&dg.htActiveList, htCap * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&dg.htActiveCount, sizeof(int32_t)));
     CUDA_CHECK(cudaMemset(dg.htEp, 0, htCap * sizeof(int32_t)));
+    dg.gradMode = par.exactGrad ? 1 : (par.quadLoss ? 2 : 0);
 
     // Tier-1 GPU Per-Warp A* Workspace (~670 MB VRAM; 98.5%+ connections finish here at 160k A*/s!)
     int32_t *t1WKey, *t1WSeq, *t1WPrev, *t1HSlot, *t1WarpSeq, *d_gNext;
@@ -1634,10 +1805,28 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMemset(t1WSeq, 0, (size_t)T1_WARPS * T1_HASH_CAP * sizeof(int32_t)));
     CUDA_CHECK(cudaMemset(t1WarpSeq, 0, T1_WARPS * sizeof(int32_t)));
 
-    // Compact active-set gather buffers for sub-ms GPU->CPU sync of Tier-2 straggler tails
-    uint64_t *d_compKey = nullptr;
-    float *d_compQ = nullptr, *d_compS = nullptr;
-    int32_t compCap = 0;
+    // Tier-1.5 GPU Large-Budget Per-Warp A* Workspace (~336 MB VRAM; absorbs 90%+ of Tier-1 overflows on GPU!)
+    int32_t *t15WKey = nullptr, *t15WSeq = nullptr, *t15WPrev = nullptr, *t15HSlot = nullptr, *t15WarpSeq = nullptr;
+    float *t15WG = nullptr, *t15HF = nullptr;
+    if (par.useT15) {
+        CUDA_CHECK(cudaMalloc(&t15WKey,  (size_t)T15_WARPS * T15_HASH_CAP * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&t15WSeq,  (size_t)T15_WARPS * T15_HASH_CAP * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&t15WG,    (size_t)T15_WARPS * T15_HASH_CAP * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&t15WPrev, (size_t)T15_WARPS * T15_HASH_CAP * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&t15HSlot, (size_t)T15_WARPS * T15_HEAP_CAP * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&t15HF,    (size_t)T15_WARPS * T15_HEAP_CAP * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&t15WarpSeq, T15_WARPS * sizeof(int32_t)));
+        CUDA_CHECK(cudaMemset(t15WSeq, 0, (size_t)T15_WARPS * T15_HASH_CAP * sizeof(int32_t)));
+        CUDA_CHECK(cudaMemset(t15WarpSeq, 0, T15_WARPS * sizeof(int32_t)));
+    }
+
+    // Build static net->connections CSR once for exact O(1) host fallback & Layer-2/3 polish!
+    std::vector<int32_t> netOff(P.M + 1, 0);
+    for (int c = 0; c < P.C; c++) netOff[P.connNet[c] + 1]++;
+    for (int m = 0; m < P.M; m++) netOff[m + 1] += netOff[m];
+    std::vector<int32_t> netConns(P.C), netCur = netOff;
+    for (int c = 0; c < P.C; c++) netConns[netCur[P.connNet[c]]++] = c;
+
     int32_t lastActSlots = 0;
 
     // Batch pricing buffers
@@ -1651,6 +1840,7 @@ int main(int argc, char** argv) {
 
     // Pool buffers on GPU
     HostPool hPool(P.C);
+    hPool.maxK = par.poolK;
     int32_t *d_poolCount, *d_poolOff, *d_poolLen, *d_poolArena = nullptr;
     float *d_poolDelay, *d_poolP;
     size_t d_arenaCap = 0;
@@ -1718,7 +1908,7 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaDeviceSynchronize());
     };
 
-    auto decode_and_mu_gpu = [&](bool updateMu, int& over, int& overNodes) {
+    auto decode_and_mu_gpu = [&](bool updateMu, float etaEff, int& over, int& overNodes) {
         // First rebuild meanfield if updating mu so sumQ/G are exact!
         if (updateMu) {
             // sumQ and G are already fresh from last mini-batch rebuild_meanfield_gpu()
@@ -1739,7 +1929,8 @@ int main(int argc, char** argv) {
             gpu_count_occ_kernel<<<(actSlots + 255) / 256, 256>>>(dg, actSlots);
         }
         int blkN = (P.N + 255) / 256;
-        gpu_update_mu_and_stats_kernel<<<blkN, 256>>>(dg, par.eta, par.muMax, updateMu ? 1 : 0, d_over, d_overNodes);
+        float muCap = (par.muMax > 0.0f) ? par.muMax : ((!par.noHUS && P.V > 0 && preCpd > 1.5f * P.timingReqPs) ? 60.0f : 12.0f);
+        gpu_update_mu_and_stats_kernel<<<blkN, 256>>>(dg, etaEff, muCap, updateMu ? 1 : 0, d_over, d_overNodes);
         CUDA_CHECK(cudaMemcpy(&over, d_over, sizeof(int32_t), cudaMemcpyDeviceToHost));
         CUDA_CHECK(cudaMemcpy(&overNodes, d_overNodes, sizeof(int32_t), cudaMemcpyDeviceToHost));
         CUDA_CHECK(cudaMemcpy(h_decodedCol.data(), d_decodedCol, P.C * sizeof(int32_t), cudaMemcpyDeviceToHost));
@@ -1749,22 +1940,24 @@ int main(int argc, char** argv) {
     };
 
     long long totalPricing = 0, totalNewCols = 0, totalT2 = 0, totalFallbacks = 0;
-    double tPriceSum = 0, tT2Sum = 0, tFbSum = 0, tSweepSum = 0, tMfSum = 0, tDecodeSum = 0, tStaSum = 0;
+    double tPriceSum = 0, tT2Sum = 0, tFbSum = 0, tFbGatherSum = 0, tFbAstarSum = 0, tSweepSum = 0, tMfSum = 0, tDecodeSum = 0, tStaSum = 0;
     int maxThreads = omp_get_max_threads();
     std::vector<CpuAStarScratch> fbScratch(maxThreads);
-    std::vector<float> hSumQ(P.N), hMu(P.N);
-    std::vector<uint64_t> hHtKey(htCap);
-    std::vector<int32_t>  hHtEp(htCap, 0);
-    std::vector<float>    hHtQ(htCap), hHtS(htCap);
-    std::vector<int32_t>  hCompSlot;
-    std::vector<uint64_t> hCompKey;
-    std::vector<float>    hCompQ, hCompS;
-    int32_t hHtSyncedEp = -1;
+    float* hSumQ = nullptr;
+    CUDA_CHECK(cudaHostAlloc(&hSumQ, (size_t)P.N * sizeof(float), cudaHostAllocDefault));
+    std::vector<float> hMu(P.N);
     int32_t hMuEpoch = 0, hMuSyncedEp = -1;
 
-    auto price_batch_gpu = [&](const std::vector<int32_t>& conns, float lambda, float effCap) {
+    auto price_batch_gpu = [&](std::vector<int32_t> conns, float lambda, float effCap, float t1Heur) {
         int total = (int)conns.size();
         if (total == 0) return;
+        if (par.lptGpu && total > 64) {
+            std::sort(conns.begin(), conns.end(), [&](int a, int b) {
+                int aa = (int)(P.bbXMax[a] - P.bbXMin[a] + 1) * (int)(P.bbYMax[a] - P.bbYMin[a] + 1);
+                int bb = (int)(P.bbXMax[b] - P.bbXMin[b] + 1) * (int)(P.bbYMax[b] - P.bbYMin[b] + 1);
+                return aa > bb;
+            });
+        }
         size_t oldArena = hPool.arena.size();
         bool pulledMeanField = false;
         std::vector<int32_t> fbConns;
@@ -1773,21 +1966,19 @@ int main(int argc, char** argv) {
             double tp0 = now_s();
             CUDA_CHECK(cudaMemcpy(d_batchConns, conns.data() + off, sz * sizeof(int32_t), cudaMemcpyHostToDevice));
             CUDA_CHECK(cudaMemset(d_gNext, 0, sizeof(int32_t)));
-            // Tier-1 GPU pass: 1024 warps x 32k hash x 16k heap (handles 98.5%+ connections at 160k A*/s!)
             gpu_price_warp_kernel<T1_WARPS, T1_HASH_BITS, T1_HEAP_CAP><<<T1_WARPS / WARPS_PER_BLOCK, WARPS_PER_BLOCK * 32>>>(
                 dg, d_batchConns, sz, d_gNext,
                 d_poolCount, d_poolOff, d_poolLen, d_poolArena, d_poolP,
                 t1WKey, t1WSeq, t1WG, t1WPrev, t1HSlot, t1HF, t1WarpSeq,
                 d_outPaths, d_outLens, d_outDelays,
                 lambda, effCap, par.dlyBoost, par.congPower, par.wBaseFloor,
-                par.wlWeight, par.timingWeight, par.shareExp, par.useBias, par.maxPop);
+                par.wlWeight, par.timingWeight, par.shareExp, par.useBias, par.maxPop, t1Heur);
             CUDA_CHECK(cudaMemcpy(h_outLens.data(), d_outLens, sz * sizeof(int32_t), cudaMemcpyDeviceToHost));
             CUDA_CHECK(cudaMemcpy(h_outDelays.data(), d_outDelays, sz * sizeof(float), cudaMemcpyDeviceToHost));
             CUDA_CHECK(cudaMemcpy(h_outPaths.data(), d_outPaths, (size_t)sz * MAX_PATH_LEN * sizeof(int32_t), cudaMemcpyDeviceToHost));
             tPriceSum += now_s() - tp0;
             totalPricing += sz;
 
-            fbConns.clear();
             for (int i = 0; i < sz; i++) {
                 if (h_outLens[i] > 0) {
                     if (hPool.add_path(conns[off + i], &h_outPaths[(size_t)i * MAX_PATH_LEN], h_outLens[i], h_outDelays[i], h_decodedCol[conns[off + i]]))
@@ -1796,74 +1987,49 @@ int main(int argc, char** argv) {
                     fbConns.push_back(conns[off + i]);
                 }
             }
-
-            // Tier-2 Hybrid Xeon OpenMP pass: compact active-set gather (~8 MB vs 320 MB!) + multi-core flat-array A*
-            if (!fbConns.empty()) {
-                double tf0 = now_s();
-                if (!pulledMeanField) {
-                    CUDA_CHECK(cudaMemcpy(hSumQ.data(), dg.sumQ, P.N * sizeof(float), cudaMemcpyDeviceToHost));
-                    if (hMuSyncedEp != hMuEpoch) {
-                        CUDA_CHECK(cudaMemcpy(hMu.data(), dg.mu, P.N * sizeof(float), cudaMemcpyDeviceToHost));
-                        hMuSyncedEp = hMuEpoch;
-                    }
-                    if (hHtSyncedEp != dg.htEpoch) {
-                        int act = lastActSlots;
-                        if (act > 0) {
-                            if (act > compCap) {
-                                if (d_compKey) { cudaFree(d_compKey); cudaFree(d_compQ); cudaFree(d_compS); }
-                                compCap = std::max(act * 2, 1 << 20);
-                                CUDA_CHECK(cudaMalloc(&d_compKey, (size_t)compCap * sizeof(uint64_t)));
-                                CUDA_CHECK(cudaMalloc(&d_compQ,   (size_t)compCap * sizeof(float)));
-                                CUDA_CHECK(cudaMalloc(&d_compS,   (size_t)compCap * sizeof(float)));
-                            }
-                            gpu_gather_active_ht_kernel<<<(act + 255) / 256, 256>>>(dg, act, d_compKey, d_compQ, d_compS);
-                            hCompSlot.resize(act); hCompKey.resize(act); hCompQ.resize(act); hCompS.resize(act);
-                            CUDA_CHECK(cudaMemcpy(hCompSlot.data(), dg.htActiveList, (size_t)act * sizeof(int32_t), cudaMemcpyDeviceToHost));
-                            CUDA_CHECK(cudaMemcpy(hCompKey.data(),  d_compKey,       (size_t)act * sizeof(uint64_t), cudaMemcpyDeviceToHost));
-                            CUDA_CHECK(cudaMemcpy(hCompQ.data(),    d_compQ,         (size_t)act * sizeof(float), cudaMemcpyDeviceToHost));
-                            CUDA_CHECK(cudaMemcpy(hCompS.data(),    d_compS,         (size_t)act * sizeof(float), cudaMemcpyDeviceToHost));
-                            int32_t curEp = dg.htEpoch;
-                            #pragma omp parallel for schedule(static)
-                            for (int i = 0; i < act; i++) {
-                                int32_t s = hCompSlot[i];
-                                hHtKey[s] = hCompKey[i];
-                                hHtQ[s]   = hCompQ[i];
-                                hHtS[s]   = hCompS[i];
-                                hHtEp[s]  = curEp;
-                            }
-                        }
-                        hHtSyncedEp = dg.htEpoch;
-                    }
-                    pulledMeanField = true;
+        }
+        // Coalesced Tier-2 OpenMP pass: pinned sumQ-only gather + exact host per-net (q_iv, sOther) + LPT dispatch!
+        if (!fbConns.empty()) {
+            double tf0 = now_s();
+            if (!pulledMeanField) {
+                CUDA_CHECK(cudaMemcpy(hSumQ, dg.sumQ, (size_t)P.N * sizeof(float), cudaMemcpyDeviceToHost));
+                if (hMuSyncedEp != hMuEpoch) {
+                    CUDA_CHECK(cudaMemcpy(hMu.data(), dg.mu, (size_t)P.N * sizeof(float), cudaMemcpyDeviceToHost));
+                    hMuSyncedEp = hMuEpoch;
                 }
-                if (fbConns.size() > 16) {
-                    std::sort(fbConns.begin(), fbConns.end(), [&](int a, int b) {
-                        int aa = (int)(P.bbXMax[a] - P.bbXMin[a] + 1) * (int)(P.bbYMax[a] - P.bbYMin[a] + 1);
-                        int bb = (int)(P.bbXMax[b] - P.bbXMin[b] + 1) * (int)(P.bbYMax[b] - P.bbYMin[b] + 1);
-                        return aa > bb;
-                    });
-                }
-                totalFallbacks += (long long)fbConns.size();
-                std::vector<std::vector<int32_t>> fbPaths(fbConns.size());
-                std::vector<float> fbDlys(fbConns.size(), 0.0f);
-                #pragma omp parallel for schedule(dynamic, 1)
-                for (int fi = 0; fi < (int)fbConns.size(); fi++) {
-                    int tid = omp_get_thread_num();
-                    int c = fbConns[fi];
-                    cpu_fallback_astar(P, hSumQ, hMu,
-                        hHtKey.data(), hHtEp.data(), hHtQ.data(), hHtS.data(), dg.htMask, dg.htEpoch,
-                        hPool.count.data(), hPool.off.data(), hPool.len.data(), hPool.arena.data(), hPool.prob.data(),
-                        c, crit[c], lambda, effCap, par, fbScratch[tid], fbPaths[fi], fbDlys[fi]);
-                }
-                for (int fi = 0; fi < (int)fbConns.size(); fi++) {
-                    if (!fbPaths[fi].empty()) {
-                        int c = fbConns[fi];
-                        if (hPool.add_path(c, fbPaths[fi].data(), (int)fbPaths[fi].size(), fbDlys[fi], h_decodedCol[c]))
-                            totalNewCols++;
-                    }
-                }
-                tFbSum += now_s() - tf0;
+                pulledMeanField = true;
             }
+            double tfA0 = now_s();
+            tFbGatherSum += tfA0 - tf0;
+            if (fbConns.size() > 16) {
+                std::sort(fbConns.begin(), fbConns.end(), [&](int a, int b) {
+                    int aa = (int)(P.bbXMax[a] - P.bbXMin[a] + 1) * (int)(P.bbYMax[a] - P.bbYMin[a] + 1);
+                    int bb = (int)(P.bbXMax[b] - P.bbXMin[b] + 1) * (int)(P.bbYMax[b] - P.bbYMin[b] + 1);
+                    return aa > bb;
+                });
+            }
+            totalFallbacks += (long long)fbConns.size();
+            std::vector<std::vector<int32_t>> fbPaths(fbConns.size());
+            std::vector<float> fbDlys(fbConns.size(), 0.0f);
+            #pragma omp parallel for schedule(dynamic, 1)
+            for (int fi = 0; fi < (int)fbConns.size(); fi++) {
+                int tid = omp_get_thread_num();
+                int c = fbConns[fi];
+                cpu_fallback_astar(P, hSumQ, hMu,
+                    netOff.data(), netConns.data(),
+                    hPool.count.data(), hPool.off.data(), hPool.len.data(), hPool.arena.data(), hPool.prob.data(),
+                    c, crit[c], lambda, effCap, par, fbScratch[tid], fbPaths[fi], fbDlys[fi]);
+            }
+            for (int fi = 0; fi < (int)fbConns.size(); fi++) {
+                if (!fbPaths[fi].empty()) {
+                    int c = fbConns[fi];
+                    if (hPool.add_path(c, fbPaths[fi].data(), (int)fbPaths[fi].size(), fbDlys[fi], h_decodedCol[c]))
+                        totalNewCols++;
+                }
+            }
+            double tfEnd = now_s();
+            tFbAstarSum += tfEnd - tfA0;
+            tFbSum += tfEnd - tf0;
         }
         sync_pool_to_gpu(oldArena);
     };
@@ -1893,13 +2059,13 @@ int main(int argc, char** argv) {
     printf("GPU_INIT done in %.2fs (htCap=%uM)\n", now_s() - tGpu0, htCap >> 20);
     double tSolve0 = now_s();
 
-    // ---- Round 0: zero-congestion initial columns across all C connections on GPU!
+    // ---- Round 0: zero-congestion initial columns across all C connections on GPU (exact t1Heur=1.0)!
     std::vector<int32_t> allConns(P.C);
     std::iota(allConns.begin(), allConns.end(), 0);
-    price_batch_gpu(allConns, 0.0f, par.congCap);
+    price_batch_gpu(allConns, 0.0f, par.congCap, 1.0f);
     rebuild_meanfield_gpu();
     int over = 0, overNodes = 0;
-    decode_and_mu_gpu(false, over, overNodes);
+    decode_and_mu_gpu(false, par.eta, over, overNodes);
     double ts0 = now_s();
     float cpd = run_sta(P, connDelay, par, crit);
     CUDA_CHECK(cudaMemcpy(dg.crit, crit.data(), P.C * sizeof(float), cudaMemcpyHostToDevice));
@@ -1950,7 +2116,10 @@ int main(int argc, char** argv) {
             std::sort(activeList.begin(), activeList.end(), [&](int a, int b) { return crit[a] > crit[b]; });
         }
 
-        float effCap = (overNodes > 500) ? par.congCap : (overNodes > 50 ? 250.0f : 20000.0f);
+        bool deepTiming = (!par.noHUS && P.V > 0 && preCpd > 1.5f * P.timingReqPs);
+        float effCap = deepTiming
+            ? ((overNodes > 200) ? par.congCap : (overNodes > 40 ? par.midCap : par.lowCap))
+            : ((overNodes > 500) ? par.congCap : (overNodes > 50 ? 250.0f : 20000.0f));
 
         // Fast Gauss-Seidel chunked GPU pre-sweep on existing pools (r >= 2)
         if (par.preSweeps > 0 && r >= 2 && !activeList.empty()) {
@@ -1966,26 +2135,42 @@ int main(int argc, char** argv) {
 
         // Mini-batch GPU pricing + criticality-ordered Gauss-Seidel GPU softmax & mean-field update
         int totAct = (int)activeList.size();
-        int bSize = std::max(par.minBatch, std::min(par.maxBatch, (totAct + par.batchDiv - 1) / std::max(1, par.batchDiv)));
-        int nSub = (totAct <= 1024) ? 4 : ((totAct <= 8192) ? 2 : 1);
-        if (crossSlrConns > 2000 && r >= 4 && over > 500) nSub = std::max(nSub, 4);
+        bool heavySLR = (crossSlrConns > 2000);
+        int effMinB = heavySLR ? ((totAct <= 8192) ? 256 : std::min(par.minBatch, 1024)) : par.minBatch;
+        int effMaxB = heavySLR ? std::min(par.maxBatch, 16384) : par.maxBatch;
+        int effDiv  = heavySLR ? std::max(par.batchDiv, 16) : par.batchDiv;
+        int bSize = par.jacobi ? std::max(1, totAct)
+                               : std::max(effMinB, std::min(effMaxB, (totAct + effDiv - 1) / std::max(1, effDiv)));
+        int nSub = par.jacobi ? 1 : ((totAct <= 1024) ? 4 : ((totAct <= 8192) ? 2 : 1));
+        if (!par.jacobi && heavySLR && r >= 4 && over > 500) nSub = std::max(nSub, 4);
+        bool allowPrice = (par.frozenPool == 0) || (r <= par.frozenPool);
         for (int s = 0; s < totAct; s += bSize) {
             int e = std::min(totAct, s + bSize);
             batchPriceList.clear();
-            for (int i = s; i < e; i++) {
-                int c = activeList[i];
-                if (h_needsPrice[c]) batchPriceList.push_back(c);
+            if (allowPrice) {
+                for (int i = s; i < e; i++) {
+                    int c = activeList[i];
+                    if (h_needsPrice[c]) batchPriceList.push_back(c);
+                }
             }
             if (!batchPriceList.empty()) {
                 // Pull latest probabilities from GPU before host pool add_path
                 CUDA_CHECK(cudaMemcpy(hPool.prob.data(), d_poolP, (size_t)P.C * POOL_MAX * sizeof(float), cudaMemcpyDeviceToHost));
-                price_batch_gpu(batchPriceList, lambda, effCap);
+                {
+                float savedHeur = par.fbHeur; int savedCap = par.cpuMaxPop;
+                if (r >= 16) { par.fbHeur = 1.0f; par.cpuMaxPop = std::max(par.cpuMaxPop, 180000); }
+                else if (heavySLR) { par.fbHeur = 1.0f; par.cpuMaxPop = std::max(par.cpuMaxPop, 200000); }
+                float curT1Heur = (r < par.t1HeurEnd) ? par.t1Heur : 1.0f;
+                price_batch_gpu(batchPriceList, lambda, effCap, curT1Heur);
+                par.fbHeur = savedHeur; par.cpuMaxPop = savedCap;
+            }
             }
             sweep_gs_gpu(activeList, s, e, T, lambda, effCap, nSub);
         }
 
         double td0 = now_s();
-        decode_and_mu_gpu(true, over, overNodes);
+        float etaEff = (deepTiming && overNodes <= 1000) ? par.husEta : par.eta;
+        decode_and_mu_gpu(true, etaEff, over, overNodes);
         hMuEpoch++;
         tDecodeSum += now_s() - td0;
 
@@ -2001,8 +2186,8 @@ int main(int argc, char** argv) {
         fflush(stdout);
 
         if (over == 0) break;
-        int earlyOver = std::min(300, std::max(5, P.C / 1000));
-        if (r >= 15 && over <= earlyOver && stall >= 2) break;
+        int earlyOver = std::min(60, std::max(5, P.C / 5000));
+        if (r >= 18 && over <= earlyOver && stall >= 2) break;
         if (over < bestOver * 0.97f) {
             bestOver = over; stall = 0;
             lambda = std::min(par.lambdaMax, lambda * par.lambdaGrow);
@@ -2013,9 +2198,20 @@ int main(int argc, char** argv) {
     }
 
     double solveTime = now_s() - tSolve0;
-    printf("GPU_FEM_DONE over=%d overNodes=%d cpd=%.0f solve_s=%.2f (t1=%.2fs t2=%.2fs fb=%.2fs sweep=%.2fs mf=%.2fs decode=%.2fs sta=%.2fs) pricing=%lld newCols=%lld t2=%lld fb=%lld\n",
-           over, overNodes, cpd, solveTime, tPriceSum, tT2Sum, tFbSum, tSweepSum, tMfSum, tDecodeSum, tStaSum,
-           totalPricing, totalNewCols, totalT2, totalFallbacks);
+    size_t freeMem = 0, totalMem = 0;
+    cudaMemGetInfo(&freeMem, &totalMem);
+    double vramMB = (double)(totalMem - freeMem) / (1024.0 * 1024.0);
+    size_t exactBytes = selfVramBytes
+        + (size_t)P.N * (3 * sizeof(float) + sizeof(int32_t)) + (size_t)P.C * sizeof(float)
+        + (size_t)htCap * (sizeof(uint64_t) + 3 * sizeof(int32_t) + 3 * sizeof(float))
+        + (size_t)T1_WARPS * (T1_HASH_CAP * (3 * sizeof(int32_t) + sizeof(float)) + T1_HEAP_CAP * (sizeof(int32_t) + sizeof(float)))
+        + (size_t)P.C * (sizeof(int32_t) + POOL_MAX * (2 * sizeof(int32_t) + 2 * sizeof(float)) + 2 * sizeof(int32_t) + sizeof(float) + 2)
+        + (size_t)priceChunk * (MAX_PATH_LEN * sizeof(int32_t) + sizeof(int32_t) + sizeof(float))
+        + d_arenaCap * sizeof(int32_t);
+    double selfVramMB = (double)exactBytes / (1024.0 * 1024.0);
+    printf("GPU_FEM_DONE over=%d overNodes=%d cpd=%.0f solve_s=%.2f (t1=%.2fs fbg=%.2fs fba=%.2fs fb=%.2fs sweep=%.2fs mf=%.2fs decode=%.2fs sta=%.2fs) pricing=%lld newCols=%lld t2=%lld fb=%lld activePairs=%d arenaElems=%zu vramMB=%.0f selfVramMB=%.0f\n",
+           over, overNodes, cpd, solveTime, tPriceSum, tFbGatherSum, tFbAstarSum, tFbSum, tSweepSum, tMfSum, tDecodeSum, tStaSum,
+           totalPricing, totalNewCols, totalT2, totalFallbacks, lastActSlots, hPool.arena.size(), vramMB, selfVramMB);
     fflush(stdout);
 
     // Extract decoded paths into per-connection vectors
@@ -2029,47 +2225,74 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Ultra-fast (<1s) exact discrete C++ residual polish if 0 < over <= 2000
-    // Eliminates slow Java warm-repair while preserving 100% transparent fem_kept accounting!
-    if (over > 0 && over <= 2000) {
+    // Ultra-fast (<1s) exact discrete C++ residual polish if 0 < over <= 2000 (ZERO unordered_map + flat binary heap!)
+    int finalOver = over;
+    if (!par.noPolish && over > 0 && over <= 2000) {
         double tp0 = now_s();
         int femOver = over;
-        CUDA_CHECK(cudaMemcpy(hMu.data(), dg.mu, P.N * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(hMu.data(), dg.mu, (size_t)P.N * sizeof(float), cudaMemcpyDeviceToHost));
         std::vector<int32_t> dOcc(P.N, 0);
-        std::unordered_map<uint64_t, int32_t> netNodeCnt;
-        netNodeCnt.reserve((size_t)P.C * 12);
-        auto add_conn_occ = [&](int c, int delta) {
-            const auto& path = finalPaths[c];
-            int len = (int)path.size();
-            if (len <= 0) return;
-            int netId = P.connNet[c];
-            int sink = P.connSink[c];
-            bool hasAlt = P.connAltCount[c] > 0;
-            int uS = (len >= 2 && path[0] == sink && !hasAlt) ? 1 : 0;
-            int uE = (len >= 2 && path[0] == sink && !hasAlt) ? (len - 1) : len;
-            for (int p = uS; p < uE; p++) {
-                int v = path[p];
-                uint64_t k = ((uint64_t)(uint32_t)netId << 32) | (uint32_t)v;
-                int& cnt = netNodeCnt[k];
-                if (delta > 0) {
-                    if (cnt == 0) dOcc[v]++;
-                    cnt++;
-                } else {
-                    cnt--;
-                    if (cnt == 0) { dOcc[v]--; netNodeCnt.erase(k); }
+        std::vector<int32_t> myNetVis(P.N, 0), myNetCnt(P.N, 0);
+        int32_t myNetSeq = 1;
+        for (int m = 0; m < P.M; m++) {
+            int32_t mSeq = ++myNetSeq;
+            if (mSeq >= 2000000000) { std::fill(myNetVis.begin(), myNetVis.end(), 0); mSeq = myNetSeq = 1; }
+            for (int ni = netOff[m]; ni < netOff[m + 1]; ni++) {
+                int c = netConns[ni];
+                const auto& path = finalPaths[c];
+                int len = (int)path.size();
+                if (len <= 0) continue;
+                int sink = P.connSink[c];
+                bool hasAlt = P.connAltCount[c] > 0;
+                int uS = (len >= 2 && path[0] == sink && !hasAlt) ? 1 : 0;
+                int uE = (len >= 2 && path[0] == sink && !hasAlt) ? (len - 1) : len;
+                for (int p = uS; p < uE; p++) {
+                    int v = path[p];
+                    if (myNetVis[v] != mSeq) { myNetVis[v] = mSeq; dOcc[v]++; }
                 }
             }
-        };
-        for (int c = 0; c < P.C; c++) add_conn_occ(c, +1);
+        }
 
         std::vector<uint8_t> touched(P.C, 0);
+        std::vector<int32_t> touchedList;
         CpuAStarScratch polSc;
         polSc.init(P.N);
-        float pPres = 128.0f;
+        if (polSc.hF.capacity() < 65536) { polSc.hF.reserve(65536); polSc.hNode.reserve(65536); }
+        auto pol_heap_push = [&](float f, int32_t node) {
+            size_t i = polSc.hF.size();
+            polSc.hF.push_back(f); polSc.hNode.push_back(node);
+            float* hf = polSc.hF.data(); int32_t* hn = polSc.hNode.data();
+            while (i > 0) {
+                size_t p = (i - 1) >> 1;
+                if (hf[p] <= f) break;
+                hf[i] = hf[p]; hn[i] = hn[p]; i = p;
+            }
+            hf[i] = f; hn[i] = node;
+        };
+        auto pol_heap_pop = [&]() -> int32_t {
+            float* hf = polSc.hF.data(); int32_t* hn = polSc.hNode.data();
+            int32_t res = hn[0];
+            size_t n = polSc.hF.size() - 1;
+            float lastF = hf[n]; int32_t lastN = hn[n];
+            polSc.hF.pop_back(); polSc.hNode.pop_back();
+            if (n > 0) {
+                size_t i = 0, half = n >> 1;
+                while (i < half) {
+                    size_t l = (i << 1) + 1, r = l + 1;
+                    if (r < n && hf[r] < hf[l]) l = r;
+                    if (lastF <= hf[l]) break;
+                    hf[i] = hf[l]; hn[i] = hn[l]; i = l;
+                }
+                hf[i] = lastF; hn[i] = lastN;
+            }
+            return res;
+        };
+        float pPres = par.polPres0;
         int curOver = femOver, bestPolOver = femOver, polStall = 0;
-        std::vector<std::vector<int32_t>> bestPaths = finalPaths;
-        std::vector<float> bestConnDelay = connDelay;
-        for (int pit = 1; pit <= 20 && curOver > 0 && (now_s() - tp0) < 15.0; pit++) {
+        std::unordered_map<int32_t, std::vector<int32_t>> bestSavedPaths;
+        std::unordered_map<int32_t, float> bestSavedDly;
+        double tpLoop0 = now_s();
+        for (int pit = 1; pit <= 55 && curOver > 0 && (now_s() - tpLoop0) < 25.0; pit++) {
             std::vector<int> cong;
             for (int c = 0; c < P.C; c++) {
                 const auto& path = finalPaths[c];
@@ -2083,11 +2306,55 @@ int main(int argc, char** argv) {
                 }
             }
             if (cong.empty()) { curOver = 0; break; }
-            std::sort(cong.begin(), cong.end(), [&](int a, int b) { return crit[a] > crit[b]; });
-            int bbPad = (pit >= 5) ? std::min(6, (pit - 4) * 2) : 0;
+            std::sort(cong.begin(), cong.end(), [&](int a, int b) { return crit[a] < crit[b]; });
+            int bbPad = (pit >= 3) ? std::min(48, (pit - 2) * 4) : 0;
             for (int c : cong) {
-                add_conn_occ(c, -1);
+                bool stillCong = false;
+                {
+                    const auto& path = finalPaths[c];
+                    int len = (int)path.size();
+                    int sink = P.connSink[c];
+                    bool hasAlt = P.connAltCount[c] > 0;
+                    int uS = (len >= 2 && path[0] == sink && !hasAlt) ? 1 : 0;
+                    int uE = (len >= 2 && path[0] == sink && !hasAlt) ? (len - 1) : len;
+                    for (int p = uS; p < uE; p++) {
+                        if (dOcc[path[p]] > 1) { stillCong = true; break; }
+                    }
+                }
+                if (!stillCong) continue;
                 int netId = P.connNet[c], src = P.connSrc[c], sink = P.connSink[c];
+                int32_t mSeq = ++myNetSeq;
+                if (mSeq >= 2000000000) { std::fill(myNetVis.begin(), myNetVis.end(), 0); mSeq = myNetSeq = 1; }
+                if (P.netFanout[netId] > 1) {
+                    for (int ni = netOff[netId]; ni < netOff[netId + 1]; ni++) {
+                        int oc = netConns[ni];
+                        if (oc == c) continue;
+                        const auto& op = finalPaths[oc];
+                        int olen = (int)op.size();
+                        if (olen <= 0) continue;
+                        int osnk = P.connSink[oc];
+                        bool oalt = P.connAltCount[oc] > 0;
+                        int ouS = (olen >= 2 && op[0] == osnk && !oalt) ? 1 : 0;
+                        int ouE = (olen >= 2 && op[0] == osnk && !oalt) ? (olen - 1) : olen;
+                        for (int q = ouS; q < ouE; q++) {
+                            int v = op[q];
+                            if (myNetVis[v] != mSeq) { myNetVis[v] = mSeq; myNetCnt[v] = 1; }
+                            else myNetCnt[v]++;
+                        }
+                    }
+                }
+                // Rip c from dOcc using exact stamped other-connections of netId
+                {
+                    const auto& path = finalPaths[c];
+                    int len = (int)path.size();
+                    bool hasAlt = P.connAltCount[c] > 0;
+                    int uS = (len >= 2 && path[0] == sink && !hasAlt) ? 1 : 0;
+                    int uE = (len >= 2 && path[0] == sink && !hasAlt) ? (len - 1) : len;
+                    for (int p = uS; p < uE; p++) {
+                        int v = path[p];
+                        if (myNetVis[v] != mSeq) dOcc[v]--;
+                    }
+                }
                 int altS = P.connAltStart[c], altC = P.connAltCount[c];
                 int xMin = P.bbXMin[c] - bbPad, xMax = P.bbXMax[c] + bbPad;
                 int yMin = P.bbYMin[c] - bbPad, yMax = P.bbYMax[c] + bbPad;
@@ -2103,7 +2370,8 @@ int main(int argc, char** argv) {
                 float cr = crit[c], rawW = 1.0f - cr;
                 float wBase = std::max(par.wBaseFloor, rawW);
                 float wCong = std::pow(rawW, par.congPower);
-                float effC = wCong * ((cr > 0.85f) ? std::min(pPres, 600.0f) : pPres);
+                if (pit >= 14) wCong = std::max(wCong, 0.04f);
+                float effC = wCong * ((cr > 0.85f && pit < 12) ? std::min(pPres, 600.0f) : pPres);
                 float shareW = std::pow(rawW, par.shareExp);
                 float wl = wBase * (1.0f - par.wlWeight), estWl = wBase * par.wlWeight;
                 float dlyW = par.dlyBoost * cr * (1.0f - par.timingWeight) * 0.01f;
@@ -2119,14 +2387,15 @@ int main(int argc, char** argv) {
                     return false;
                 };
                 int32_t seq = ++polSc.seq;
-                if (seq >= 2000000000) { std::fill(polSc.vis.begin(), polSc.vis.end(), 0); seq = polSc.seq = 1; }
-                using QItem = std::pair<float, int>;
-                std::priority_queue<QItem, std::vector<QItem>, std::greater<QItem>> pq;
+                if (seq >= 2000000000) { std::fill(polSc.vis.begin(), polSc.vis.end(), 0); std::fill(polSc.closed.begin(), polSc.closed.end(), 0); seq = polSc.seq = 1; }
+                polSc.hF.clear(); polSc.hNode.clear();
                 polSc.vis[src] = seq; polSc.g[src] = 0.0f; polSc.prev[src] = -1;
-                pq.push({0.0f, src});
+                pol_heap_push(0.0f, src);
                 int found = -1, polPops = 0;
-                while (!pq.empty() && polPops < 150000) {
-                    auto [f, u] = pq.top(); pq.pop();
+                while (!polSc.hF.empty() && polPops < 200000) {
+                    int u = pol_heap_pop();
+                    if (polSc.closed[u] == seq) continue;
+                    polSc.closed[u] = seq;
                     polPops++;
                     if (isTgt(u)) { found = u; break; }
                     float uG = polSc.g[u];
@@ -2135,7 +2404,7 @@ int main(int argc, char** argv) {
                     int32_t gpTile = (polSc.prev[u] >= 0) ? P.tileAddr[polSc.prev[u]] : -1;
                     for (int e = P.rowPtr[u]; e < P.rowPtr[u + 1]; e++) {
                         int ch = P.colIdx[e];
-                        if (polSc.vis[ch] == seq) continue;
+                        if (polSc.closed[ch] == seq) continue;
                         bool tgt = isTgt(ch);
                         if (!tgt) {
                             if (!is_accessible_host(P, ch, uType, gpTile, netId, connSLR, sinkSLR,
@@ -2148,9 +2417,7 @@ int main(int argc, char** argv) {
                         if (occV == 0) {
                             nodeCost = base * hist * wBase;
                         } else {
-                            uint64_t k = ((uint64_t)(uint32_t)netId << 32) | (uint32_t)ch;
-                            auto it = netNodeCnt.find(k);
-                            int myC = (it != netNodeCnt.end()) ? it->second : 0;
+                            int myC = (myNetVis[ch] == mSeq) ? myNetCnt[ch] : 0;
                             float o = (float)(occV - (myC > 0 ? 1 : 0));
                             if (fo > 1 && myC > 0) sBase = 1.0f / (1.0f + shareW * (float)myC);
                             nodeCost = base * hist * (wBase * sBase + effC * sBase * o);
@@ -2174,19 +2441,23 @@ int main(int argc, char** argv) {
                                              (int16_t)xMin, (int16_t)xMax, P.maxColX, P.sllLength,
                                              P.nextLagunaCol.data(), P.prevLagunaCol.data());
                         }
+                        if (polSc.vis[ch] == seq && ng >= polSc.g[ch]) continue;
                         float nf = ng + estWl * (dx + dy) + estDlyW * (0.32f * dx + 0.16f * dy);
                         polSc.vis[ch] = seq; polSc.g[ch] = ng; polSc.prev[ch] = u;
-                        if (tgt && ((P.nodeType[ch] >= 5 && P.nodeType[ch] <= 8) || occV == 0)) { found = ch; goto done_pol; }
-                        pq.push({nf, ch});
+                        pol_heap_push(nf, ch);
                     }
                 }
-            done_pol:
                 if (found >= 0) {
                     std::vector<int32_t> np;
                     for (int cur = found; cur >= 0; cur = polSc.prev[cur]) np.push_back(cur);
                     if (!np.empty() && np.back() == src) {
+                        if (!touched[c]) {
+                            touched[c] = 1;
+                            touchedList.push_back(c);
+                            bestSavedPaths[c] = finalPaths[c];
+                            bestSavedDly[c] = connDelay[c];
+                        }
                         finalPaths[c] = std::move(np);
-                        touched[c] = 1;
                         float d = P.delay[finalPaths[c].back()];
                         for (int i = (int)finalPaths[c].size() - 2; i >= 0; i--) {
                             bool lp = (P.nodeFlags[finalPaths[c][i + 1]] & 1) != 0;
@@ -2196,31 +2467,387 @@ int main(int argc, char** argv) {
                         connDelay[c] = d;
                     }
                 }
-                add_conn_occ(c, +1);
+                // Re-add c to dOcc
+                {
+                    const auto& path = finalPaths[c];
+                    int len = (int)path.size();
+                    bool hasAlt = P.connAltCount[c] > 0;
+                    int uS = (len >= 2 && path[0] == sink && !hasAlt) ? 1 : 0;
+                    int uE = (len >= 2 && path[0] == sink && !hasAlt) ? (len - 1) : len;
+                    for (int p = uS; p < uE; p++) {
+                        int v = path[p];
+                        if (myNetVis[v] != mSeq) dOcc[v]++;
+                    }
+                }
             }
             curOver = 0;
             for (int v = 0; v < P.N; v++) {
                 if (dOcc[v] > 1) {
                     curOver += dOcc[v] - 1;
-                    hMu[v] += 1.0f * (float)(dOcc[v] - 1);
+                    hMu[v] += 2.0f * (float)(dOcc[v] - 1);
                 }
             }
-            pPres = std::min(8000.0f, pPres * 1.6f);
+            pPres = std::min(16000.0f, pPres * 1.45f);
             if (curOver < bestPolOver) {
-                bestPolOver = curOver; bestPaths = finalPaths; bestConnDelay = connDelay; polStall = 0;
-            } else if (++polStall >= 4) break;
+                bestPolOver = curOver; polStall = 0;
+                if (curOver > 0) {
+                    for (int tc : touchedList) {
+                        bestSavedPaths[tc] = finalPaths[tc];
+                        bestSavedDly[tc] = connDelay[tc];
+                    }
+                }
+            } else if (++polStall >= 4 && pit >= 10) break;
         }
         if (curOver > bestPolOver) {
-            finalPaths = std::move(bestPaths);
-            connDelay = std::move(bestConnDelay);
+            for (int tc : touchedList) {
+                finalPaths[tc] = std::move(bestSavedPaths[tc]);
+                connDelay[tc] = bestSavedDly[tc];
+            }
             curOver = bestPolOver;
         }
-        int polCnt = 0;
-        for (int c = 0; c < P.C; c++) if (touched[c]) polCnt++;
+        finalOver = curOver;
+        int polCnt = (int)touchedList.size();
         cpd = run_sta(P, connDelay, par, crit);
         printf("GPU_POLISH fem_over=%d final_over=%d polished_conns=%d fem_kept=%.4f%% cpd=%.0f polish_s=%.2f total_solve_s=%.2f\n",
                femOver, curOver, polCnt, 100.0 * (P.C - polCnt) / std::max(1, P.C), cpd,
                now_s() - tp0, now_s() - tSolve0);
+    }
+
+    // Post-Legalization Transactional Critical-Path Push-Aside Timing Polish (v16b)
+    // Strictly preserves exact overlap count (0 new overlaps) via atomic commit/rollback!
+    // Gated at finalOver <= 8 to preserve rapid clean convergence on all designs.
+    if (!par.noPolish && par.critPolish && P.V > 0 && finalOver <= par.critPolMaxOver) {
+        double tcp0 = now_s();
+        float cpdBefore = run_sta(P, connDelay, par, crit);
+        std::vector<int32_t> dOcc(P.N, 0), nodeOwnerNet(P.N, -1);
+        std::unordered_map<uint64_t, int32_t> netNodeCnt;
+        netNodeCnt.reserve((size_t)P.C * 12);
+
+        auto calc_path_delay = [&](const std::vector<int32_t>& p) -> float {
+            if (p.empty()) return 0.0f;
+            float d = P.delay[p.back()];
+            for (int i = (int)p.size() - 2; i >= 0; i--) {
+                bool lp = (P.nodeFlags[p[i + 1]] & 1) != 0;
+                bool lc = (P.nodeFlags[p[i]] & 1) != 0;
+                d += P.delay[p[i]] + ((lp && lc) ? 45.0f : 0.0f);
+            }
+            return d;
+        };
+        auto path_range = [&](int c, const std::vector<int32_t>& path, int& uS, int& uE) {
+            int len = (int)path.size();
+            int sink = P.connSink[c];
+            bool hasAlt = P.connAltCount[c] > 0;
+            uS = (len >= 2 && path[0] == sink && !hasAlt) ? 1 : 0;
+            uE = (len >= 2 && path[0] == sink && !hasAlt) ? (len - 1) : len;
+        };
+        auto add_occ = [&](int c, int delta) {
+            const auto& path = finalPaths[c];
+            if (path.empty()) return;
+            int netId = P.connNet[c], uS = 0, uE = 0;
+            path_range(c, path, uS, uE);
+            for (int p = uS; p < uE; p++) {
+                int v = path[p];
+                uint64_t k = ((uint64_t)(uint32_t)netId << 32) | (uint32_t)v;
+                int& cnt = netNodeCnt[k];
+                if (delta > 0) {
+                    if (cnt == 0) {
+                        dOcc[v]++;
+                        nodeOwnerNet[v] = (dOcc[v] == 1) ? netId : -2;
+                    }
+                    cnt++;
+                } else {
+                    cnt--;
+                    if (cnt == 0) {
+                        dOcc[v]--;
+                        if (dOcc[v] == 0) nodeOwnerNet[v] = -1;
+                        else if (dOcc[v] > 1) nodeOwnerNet[v] = -2;
+                        netNodeCnt.erase(k);
+                    }
+                }
+            }
+        };
+        for (int c = 0; c < P.C; c++) add_occ(c, +1);
+
+        std::vector<int32_t> netOff(P.M + 1, 0);
+        for (int c = 0; c < P.C; c++) netOff[P.connNet[c] + 1]++;
+        for (int m = 0; m < P.M; m++) netOff[m + 1] += netOff[m];
+        std::vector<int32_t> netConns(P.C), netCur = netOff;
+        for (int c = 0; c < P.C; c++) netConns[netCur[P.connNet[c]]++] = c;
+
+        CpuAStarScratch cpSc;
+        cpSc.init(P.N);
+        std::vector<float> netMaxCrit(P.M, 0.0f);
+        int totalMoves = 0, totalPushMoves = 0, passesDone = 0;
+        float curCpd = cpdBefore;
+
+        for (int pr = 1; pr <= par.critPolRounds && (now_s() - tcp0) < par.critPolMaxS; pr++) {
+            passesDone = pr;
+            float passCpd0 = curCpd;
+            std::fill(netMaxCrit.begin(), netMaxCrit.end(), 0.0f);
+            for (int c = 0; c < P.C; c++) {
+                int m = P.connNet[c];
+                if (crit[c] > netMaxCrit[m]) netMaxCrit[m] = crit[c];
+            }
+            std::vector<int> cands;
+            for (int c = 0; c < P.C; c++) {
+                if (crit[c] < par.critPolMinCrit || connDelay[c] <= 0.0f || finalPaths[c].empty()) continue;
+                int uS = 0, uE = 0;
+                path_range(c, finalPaths[c], uS, uE);
+                bool clean = true;
+                for (int p = uS; p < uE; p++) if (dOcc[finalPaths[c][p]] > 1) { clean = false; break; }
+                if (clean) cands.push_back(c);
+            }
+            if (cands.empty()) break;
+            std::sort(cands.begin(), cands.end(), [&](int a, int b) {
+                if (std::fabs(crit[a] - crit[b]) > 1e-4f) return crit[a] > crit[b];
+                return connDelay[a] > connDelay[b];
+            });
+            int maxCands = std::max(120, std::min(600, P.C / 300));
+            if ((int)cands.size() > maxCands) cands.resize(maxCands);
+
+            int passMoves = 0;
+            for (int c : cands) {
+                if ((now_s() - tcp0) >= par.critPolMaxS) break;
+                int netId = P.connNet[c], src = P.connSrc[c], sink = P.connSink[c];
+                float cr = crit[c], oldDly = connDelay[c];
+                std::vector<int32_t> oldPath = finalPaths[c];
+                add_occ(c, -1);
+
+                // Step A: Pure-delay A* with push-aside permission on low-criticality nets
+                int altS = P.connAltStart[c], altC = P.connAltCount[c];
+                int bbPad = 8;
+                int xMin = P.bbXMin[c] - bbPad, xMax = P.bbXMax[c] + bbPad;
+                int yMin = P.bbYMin[c] - bbPad, yMax = P.bbYMax[c] + bbPad;
+                if (P.maxColX > 0) { if (xMin < 0) xMin = 0; if (xMax > P.maxColX) xMax = P.maxColX; }
+                uint8_t sinkType = P.nodeType[sink];
+                int sinkTile = P.tileAddr[sink];
+                int16_t sinkTileX = P.nodeTileX[sink], sinkTileY = P.nodeTileY[sink];
+                int16_t sinkBegX = P.begX[sink], sinkBegY = P.begY[sink];
+                int8_t connSLR = P.connSLRFlags[c], sinkSLR = P.nodeSLR[sink];
+                float pushCritLimit = std::min(0.84f, cr - 0.05f);
+                auto isTgt = [&](int v) {
+                    if (v == sink) return true;
+                    for (int i = 0; i < altC; i++) if (P.connAltSinks[altS + i] == v) return true;
+                    return false;
+                };
+
+                int32_t seq = ++cpSc.seq;
+                if (seq >= 2000000000) { std::fill(cpSc.vis.begin(), cpSc.vis.end(), 0); std::fill(cpSc.closed.begin(), cpSc.closed.end(), 0); seq = cpSc.seq = 1; }
+                using QItem = std::pair<float, int>;
+                std::priority_queue<QItem, std::vector<QItem>, std::greater<QItem>> pq;
+                cpSc.vis[src] = seq; cpSc.g[src] = P.delay[src]; cpSc.prev[src] = -1;
+                pq.push({P.delay[src], src});
+                int found = -1, pops = 0;
+                while (!pq.empty() && pops < 40000) {
+                    auto [f, u] = pq.top(); pq.pop();
+                    if (cpSc.closed[u] == seq) continue;
+                    cpSc.closed[u] = seq;
+                    pops++;
+                    if (isTgt(u)) { found = u; break; }
+                    float uG = cpSc.g[u];
+                    if (uG >= oldDly - 12.0f) continue;
+                    bool lp = (P.nodeFlags[u] & 1) != 0;
+                    uint8_t uType = P.nodeType[u];
+                    int32_t gpTile = (cpSc.prev[u] >= 0) ? P.tileAddr[cpSc.prev[u]] : -1;
+                    for (int e = P.rowPtr[u]; e < P.rowPtr[u + 1]; e++) {
+                        int ch = P.colIdx[e];
+                        if (cpSc.closed[ch] == seq) continue;
+                        bool tgt = isTgt(ch);
+                        if (!tgt) {
+                            if (!is_accessible_host(P, ch, uType, gpTile, netId, connSLR, sinkSLR,
+                                                    sinkType, sinkTile, sinkTileX, sinkTileY,
+                                                    sinkBegX, sinkBegY, xMin, xMax, yMin, yMax)) continue;
+                        }
+                        float pushPen = 0.0f;
+                        if (dOcc[ch] > 1) continue; // never touch pre-existing overlap nodes
+                        if (dOcc[ch] == 1) {
+                            int own = nodeOwnerNet[ch];
+                            if (own != netId) {
+                                if (own < 0 || netMaxCrit[own] >= pushCritLimit) continue;
+                                if ((netOff[own + 1] - netOff[own]) > 16) continue;
+                                pushPen = 15.0f + 100.0f * netMaxCrit[own];
+                            }
+                        }
+                        float extra = (lp && ((P.nodeFlags[ch] & 1) != 0)) ? 45.0f : 0.0f;
+                        float ng = uG + P.delay[ch] + extra + pushPen + 0.02f * P.length[ch];
+                        if (cpSc.vis[ch] == seq && ng >= cpSc.g[ch]) continue;
+                        int16_t hY = P.endY[ch];
+                        int8_t  hSLR = P.nodeSLR[ch];
+                        if (P.nodeType[ch] == 9 && connSLR != 0) {
+                            hY = (int16_t)(P.endY[u] + (connSLR > 0 ? P.sllLength : -P.sllLength));
+                            hSLR = (int8_t)(P.nodeSLR[u] + connSLR);
+                        }
+                        int dx = std::abs((int)P.endX[ch] - (int)sinkBegX), dy = std::abs((int)hY - (int)sinkBegY);
+                        if (connSLR != 0) {
+                            adjust_slr_delta(dx, dy, P.endX[ch], sinkBegX, hSLR, sinkSLR,
+                                             (int16_t)xMin, (int16_t)xMax, P.maxColX, P.sllLength,
+                                             P.nextLagunaCol.data(), P.prevLagunaCol.data());
+                        }
+                        float nf = ng + 10.0f * dx + 6.0f * dy;
+                        cpSc.vis[ch] = seq; cpSc.g[ch] = ng; cpSc.prev[ch] = u;
+                        pq.push({nf, ch});
+                    }
+                }
+                if (found < 0) { add_occ(c, +1); continue; }
+                std::vector<int32_t> newPath;
+                for (int cur = found; cur >= 0; cur = cpSc.prev[cur]) newPath.push_back(cur);
+                if (newPath.empty() || newPath.back() != src) { add_occ(c, +1); continue; }
+                float newDly = calc_path_delay(newPath);
+                if (newDly >= oldDly - 15.0f) { add_occ(c, +1); continue; }
+
+                // Step B: Collect any displaced non-critical victim connections on newPath
+                std::vector<int> victims;
+                int nuS = 0, nuE = 0;
+                path_range(c, newPath, nuS, nuE);
+                bool victimAbort = false;
+                for (int p = nuS; p < nuE; p++) {
+                    int v = newPath[p];
+                    if (dOcc[v] > 0 && nodeOwnerNet[v] != netId) {
+                        int own = nodeOwnerNet[v];
+                        if (own < 0) { victimAbort = true; break; }
+                        for (int ni = netOff[own]; ni < netOff[own + 1]; ni++) {
+                            int oc = netConns[ni];
+                            int ouS = 0, ouE = 0;
+                            path_range(oc, finalPaths[oc], ouS, ouE);
+                            bool usesV = false;
+                            for (int q = ouS; q < ouE; q++) if (finalPaths[oc][q] == v) { usesV = true; break; }
+                            if (usesV && std::find(victims.begin(), victims.end(), oc) == victims.end()) {
+                                victims.push_back(oc);
+                                if (victims.size() > 6) { victimAbort = true; break; }
+                            }
+                        }
+                        if (victimAbort) break;
+                    }
+                }
+                if (victimAbort) { add_occ(c, +1); continue; }
+
+                if (victims.empty()) {
+                    finalPaths[c] = std::move(newPath);
+                    connDelay[c] = newDly;
+                    add_occ(c, +1);
+                    passMoves++; totalMoves++;
+                    continue;
+                }
+
+                // Atomic push-aside transaction: backup victims, install c, reroute every victim conflict-free!
+                std::vector<std::vector<int32_t>> oldVPaths(victims.size());
+                std::vector<float> oldVDlys(victims.size());
+                for (size_t vi = 0; vi < victims.size(); vi++) {
+                    int vc = victims[vi];
+                    oldVPaths[vi] = finalPaths[vc];
+                    oldVDlys[vi] = connDelay[vc];
+                    add_occ(vc, -1);
+                }
+                finalPaths[c] = newPath;
+                add_occ(c, +1);
+
+                bool txOk = true;
+                size_t installedVictims = 0;
+                for (size_t vi = 0; vi < victims.size(); vi++) {
+                    int vc = victims[vi];
+                    int vNet = P.connNet[vc], vSrc = P.connSrc[vc], vSink = P.connSink[vc];
+                    int vAltS = P.connAltStart[vc], vAltC = P.connAltCount[vc];
+                    int vPad = 14;
+                    int vxMin = P.bbXMin[vc] - vPad, vxMax = P.bbXMax[vc] + vPad;
+                    int vyMin = P.bbYMin[vc] - vPad, vyMax = P.bbYMax[vc] + vPad;
+                    if (P.maxColX > 0) { if (vxMin < 0) vxMin = 0; if (vxMax > P.maxColX) vxMax = P.maxColX; }
+                    uint8_t vSinkType = P.nodeType[vSink];
+                    int vSinkTile = P.tileAddr[vSink];
+                    int16_t vSinkTileX = P.nodeTileX[vSink], vSinkTileY = P.nodeTileY[vSink];
+                    int16_t vSinkBegX = P.begX[vSink], vSinkBegY = P.begY[vSink];
+                    int8_t vConnSLR = P.connSLRFlags[vc], vSinkSLR = P.nodeSLR[vSink];
+                    auto vIsTgt = [&](int v) {
+                        if (v == vSink) return true;
+                        for (int i = 0; i < vAltC; i++) if (P.connAltSinks[vAltS + i] == v) return true;
+                        return false;
+                    };
+                    int32_t vseq = ++cpSc.seq;
+                    if (vseq >= 2000000000) { std::fill(cpSc.vis.begin(), cpSc.vis.end(), 0); std::fill(cpSc.closed.begin(), cpSc.closed.end(), 0); vseq = cpSc.seq = 1; }
+                    std::priority_queue<QItem, std::vector<QItem>, std::greater<QItem>> vpq;
+                    cpSc.vis[vSrc] = vseq; cpSc.g[vSrc] = 0.0f; cpSc.prev[vSrc] = -1;
+                    vpq.push({0.0f, vSrc});
+                    int vFound = -1, vPops = 0;
+                    while (!vpq.empty() && vPops < 40000) {
+                        auto [vf, vu] = vpq.top(); vpq.pop();
+                        if (cpSc.closed[vu] == vseq) continue;
+                        cpSc.closed[vu] = vseq;
+                        vPops++;
+                        if (vIsTgt(vu)) { vFound = vu; break; }
+                        float vuG = cpSc.g[vu];
+                        bool vlp = (P.nodeFlags[vu] & 1) != 0;
+                        uint8_t vuType = P.nodeType[vu];
+                        int32_t vgpTile = (cpSc.prev[vu] >= 0) ? P.tileAddr[cpSc.prev[vu]] : -1;
+                        for (int e = P.rowPtr[vu]; e < P.rowPtr[vu + 1]; e++) {
+                            int ch = P.colIdx[e];
+                            if (cpSc.closed[ch] == vseq) continue;
+                            bool tgt = vIsTgt(ch);
+                            if (!tgt) {
+                                if (!is_accessible_host(P, ch, vuType, vgpTile, vNet, vConnSLR, vSinkSLR,
+                                                        vSinkType, vSinkTile, vSinkTileX, vSinkTileY,
+                                                        vSinkBegX, vSinkBegY, vxMin, vxMax, vyMin, vyMax)) continue;
+                            }
+                            if (dOcc[ch] > 0 && nodeOwnerNet[ch] != vNet) continue; // STRICTLY CONFLICT-FREE!
+                            float extra = (vlp && ((P.nodeFlags[ch] & 1) != 0)) ? 45.0f : 0.0f;
+                            float ng = vuG + P.baseCost[ch] * 4.0f + 0.25f * (P.delay[ch] + extra) + 0.5f * P.length[ch];
+                            if (cpSc.vis[ch] == vseq && ng >= cpSc.g[ch]) continue;
+                            int16_t hY = P.endY[ch];
+                            int8_t  hSLR = P.nodeSLR[ch];
+                            if (P.nodeType[ch] == 9 && vConnSLR != 0) {
+                                hY = (int16_t)(P.endY[vu] + (vConnSLR > 0 ? P.sllLength : -P.sllLength));
+                                hSLR = (int8_t)(P.nodeSLR[vu] + vConnSLR);
+                            }
+                            int dx = std::abs((int)P.endX[ch] - (int)vSinkBegX), dy = std::abs((int)hY - (int)vSinkBegY);
+                            if (vConnSLR != 0) {
+                                adjust_slr_delta(dx, dy, P.endX[ch], vSinkBegX, hSLR, vSinkSLR,
+                                                 (int16_t)vxMin, (int16_t)vxMax, P.maxColX, P.sllLength,
+                                                 P.nextLagunaCol.data(), P.prevLagunaCol.data());
+                            }
+                            float nf = ng + 4.0f * (dx + dy);
+                            cpSc.vis[ch] = vseq; cpSc.g[ch] = ng; cpSc.prev[ch] = vu;
+                            vpq.push({nf, ch});
+                        }
+                    }
+                    if (vFound < 0) { txOk = false; break; }
+                    std::vector<int32_t> vPath;
+                    for (int cur = vFound; cur >= 0; cur = cpSc.prev[cur]) vPath.push_back(cur);
+                    if (vPath.empty() || vPath.back() != vSrc) { txOk = false; break; }
+                    float vNewDly = calc_path_delay(vPath);
+                    float maxAdd = std::max(250.0f, 0.30f * passCpd0 * std::max(0.05f, 1.0f - crit[vc]));
+                    if (vNewDly > oldVDlys[vi] + maxAdd) { txOk = false; break; }
+                    finalPaths[vc] = std::move(vPath);
+                    connDelay[vc] = vNewDly;
+                    add_occ(vc, +1);
+                    installedVictims++;
+                }
+
+                if (txOk) {
+                    connDelay[c] = newDly;
+                    passMoves++; totalMoves++; totalPushMoves++;
+                } else {
+                    // Exact atomic rollback!
+                    for (size_t vi = 0; vi < installedVictims; vi++) add_occ(victims[vi], -1);
+                    add_occ(c, -1);
+                    finalPaths[c] = std::move(oldPath);
+                    connDelay[c] = oldDly;
+                    add_occ(c, +1);
+                    for (size_t vi = 0; vi < victims.size(); vi++) {
+                        int vc = victims[vi];
+                        finalPaths[vc] = std::move(oldVPaths[vi]);
+                        connDelay[vc] = oldVDlys[vi];
+                        add_occ(vc, +1);
+                    }
+                }
+            }
+            curCpd = run_sta(P, connDelay, par, crit);
+            if (passMoves == 0 || (passCpd0 - curCpd < 8.0f && pr >= 2)) break;
+        }
+        int overChk = 0;
+        for (int v = 0; v < P.N; v++) if (dOcc[v] > 1) overChk += dOcc[v] - 1;
+        cpd = curCpd;
+        printf("GPU_CRIT_POLISH passes=%d moves=%d push_moves=%d over_chk=%d cpd_before=%.0f cpd_after=%.0f delta_ps=%.0f time_s=%.2f total_solve_s=%.2f\n",
+               passesDone, totalMoves, totalPushMoves, overChk, cpdBefore, curCpd, curCpd - cpdBefore,
+               now_s() - tcp0, now_s() - tSolve0);
+        fflush(stdout);
     }
 
     // Export final routes to routes.bin

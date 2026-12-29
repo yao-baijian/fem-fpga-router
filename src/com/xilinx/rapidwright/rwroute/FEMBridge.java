@@ -34,6 +34,7 @@ import java.util.List;
 import java.util.Map;
 
 import com.xilinx.rapidwright.design.Design;
+import com.xilinx.rapidwright.design.Net;
 import com.xilinx.rapidwright.device.Device;
 import com.xilinx.rapidwright.device.IntentCode;
 import com.xilinx.rapidwright.device.Node;
@@ -55,9 +56,21 @@ public class FEMBridge extends RWRoute {
     static String nodeMapPath;
     static String routesPath;
     static double repairPres = 16.0;
+    static boolean synthTiming = false;
+    static float synthReqPs = 10000.0f;
 
     public FEMBridge(Design design, RWRouteConfig config) {
         super(design, config);
+    }
+
+    @Override
+    protected void addGlobalClkRoutingTargets(Net clk) {
+        if (design.getSeries() == Series.Versal && clk.hasPIPs()) {
+            preserveNet(clk, true);
+            numPreservedClks++;
+            return;
+        }
+        super.addGlobalClkRoutingTargets(clk);
     }
 
     @Override
@@ -176,12 +189,35 @@ public class FEMBridge extends RWRoute {
             for (RouteNode alt : c.getAltSinkRnodes()) addNode.accept(alt);
         }
 
-        // Track exclusive sink ownership (netId of sole owner, or -1)
+        // Track indirect net objects -> netId so preserved nodes are strictly owned or excluded
+        Map<Net, Integer> netObjToId = new IdentityHashMap<>();
+        for (int i = 0; i < M; i++) netObjToId.put(nets.get(i).getNet(), i);
+
+        // Track exclusive sink ownership (netId of sole owner, or M if owned by a direct/clock/static net)
         Map<RouteNode, Integer> exclOwner = new IdentityHashMap<>();
         for (Connection c : conns) {
             int nid = netToId.get(c.getNetWrapper());
             RouteNode snk = c.getSinkRnode();
             if (snk.getType().isAnyExclusiveSink()) exclOwner.put(snk, nid);
+        }
+        // Also protect every connected INT / SitePinInst node of non-indirect (direct/clock/static) nets
+        Map<Long, Integer> sitePinOwnerKey = new HashMap<>();
+        for (Net net : design.getNets()) {
+            Integer pid = netObjToId.get(net);
+            int ownerId = (pid != null) ? pid : M;
+            for (com.xilinx.rapidwright.design.SitePinInst pin : net.getPins()) {
+                if (pin.isOutPin()) continue;
+                Node pnode = pin.getConnectedNode();
+                if (pnode != null) {
+                    long k = (((long) pnode.getTile().getUniqueAddress()) << 32) | (pnode.getWireIndex() & 0xFFFFFFFFL);
+                    sitePinOwnerKey.putIfAbsent(k, ownerId);
+                }
+                Node intNode = RouterHelper.projectInputPinToINTNode(pin);
+                if (intNode != null) {
+                    long k = (((long) intNode.getTile().getUniqueAddress()) << 32) | (intNode.getWireIndex() & 0xFFFFFFFFL);
+                    sitePinOwnerKey.putIfAbsent(k, ownerId);
+                }
+            }
         }
 
         boolean isVersalExport = routingGraph.isVersal;
@@ -191,6 +227,8 @@ public class FEMBridge extends RWRoute {
             if (isVersalExport && u.getIntentCode() == IntentCode.NODE_SLL_INPUT) continue;
             for (RouteNode v : u.getChildren(routingGraph)) {
                 if (!useUTurn && v.getType() == RouteNodeType.NON_LOCAL && v.getDelay() > 10000) continue;
+                Net pnet = routingGraph.getPreservedNet(v);
+                if (pnet != null && !netObjToId.containsKey(pnet)) continue;
                 int vx = v.getEndTileXCoordinate();
                 int vy = v.getEndTileYCoordinate();
                 boolean inBB = (vx >= gMinX && vx <= gMaxX && vy >= gMinY && vy <= gMaxY);
@@ -256,6 +294,8 @@ public class FEMBridge extends RWRoute {
         float[] teFixedDelay = new float[0];
         int[] connTEStart = new int[C], connTECount = new int[C];
         ArrayList<Integer> connTEFlat = new ArrayList<>();
+        float[] synthNodeDelay = null;
+        boolean[] synthNodeLong = null;
         if (config.isTimingDriven() && timingManager != null) {
             TimingGraph tg = timingManager.getTimingGraph();
             timingReqPs = timingManager.getTimingRequirementPs();
@@ -308,6 +348,18 @@ public class FEMBridge extends RWRoute {
                 }
                 connTECount[i] = connTEFlat.size() - connTEStart[i];
             }
+        } else if (synthTiming) {
+            VersalTimingBuilder.Result sr = VersalTimingBuilder.build(
+                    design, conns, nodes, routingGraph.isVersal, synthReqPs);
+            V = sr.V; TE = sr.TE;
+            superSrcId = sr.superSrcId; superSnkId = sr.superSnkId;
+            timingReqPs = sr.timingReqPs;
+            teSrc = sr.teSrc; teDst = sr.teDst;
+            teFixedDelay = sr.teFixedDelay; teConn = sr.teConn;
+            connTEStart = sr.connTEStart; connTECount = sr.connTECount;
+            connTEFlat = sr.connTEFlat;
+            synthNodeDelay = sr.nodeDelay;
+            synthNodeLong = sr.nodeIsLong;
         }
         int CTE = connTEFlat.size();
 
@@ -315,7 +367,7 @@ public class FEMBridge extends RWRoute {
         boolean isVersal = routingGraph.isVersal;
         boolean isMultiSLR = (design.getDevice().getNumOfSLRs() > 1) && (routingGraph.nextLagunaColumn != null);
         boolean isUltraScale = (design.getSeries() == Series.UltraScale);
-        int archFlags = (isVersal ? 1 : 0) | (isMultiSLR ? 2 : 0) | (config.isTimingDriven() ? 4 : 0) | (isUltraScale ? 8 : 0);
+        int archFlags = (isVersal ? 1 : 0) | (isMultiSLR ? 2 : 0) | ((config.isTimingDriven() || synthTiming) ? 4 : 0) | (isUltraScale ? 8 : 0);
         int maxColX = (isMultiSLR && routingGraph.nextLagunaColumn != null) ? routingGraph.nextLagunaColumn.length : 0;
         int sllLength = RouteNodeGraph.SUPER_LONG_LINE_LENGTH_IN_TILES;
         int crossSlrCount = 0;
@@ -351,7 +403,7 @@ public class FEMBridge extends RWRoute {
             for (int i = 0; i <= N; i++) writeIntLE(out, rowPtr[i]);
             for (int i = 0; i < E; i++) writeIntLE(out, colIdx[i]);
             for (int i = 0; i < N; i++) writeFloatLE(out, nodes.get(i).getBaseCost());
-            for (int i = 0; i < N; i++) writeFloatLE(out, nodes.get(i).getDelay());
+            for (int i = 0; i < N; i++) writeFloatLE(out, synthNodeDelay != null ? synthNodeDelay[i] : nodes.get(i).getDelay());
             for (int i = 0; i < N; i++) writeShortLE(out, nodes.get(i).getEndTileXCoordinate());
             for (int i = 0; i < N; i++) writeShortLE(out, nodes.get(i).getEndTileYCoordinate());
             for (int i = 0; i < N; i++) writeShortLE(out, nodes.get(i).getBeginTileXCoordinate());
@@ -362,7 +414,7 @@ public class FEMBridge extends RWRoute {
             for (int i = 0; i < N; i++) {
                 RouteNode rn = nodes.get(i);
                 int fl = 0;
-                if (config.isTimingDriven() && DelayEstimatorBase.isLong(rn)) fl |= 1;
+                if ((config.isTimingDriven() && DelayEstimatorBase.isLong(rn)) || (synthNodeLong != null && synthNodeLong[i])) fl |= 1;
                 if (rn.getIntentCode() == IntentCode.NODE_PINBOUNCE) fl |= 2;
                 TileTypeEnum tte = rn.getTile().getTileTypeEnum();
                 if (Utils.isLaguna(tte)) fl |= 4;
@@ -373,9 +425,19 @@ public class FEMBridge extends RWRoute {
             for (int i = 0; i < N; i++) {
                 RouteNode rn = nodes.get(i);
                 Integer ow = exclOwner.get(rn);
-                if (ow == null && rn.getIntentCode() == IntentCode.NODE_PINBOUNCE && rn.getUsersConnectionCounts() != null && !rn.getUsersConnectionCounts().isEmpty()) {
-                    NetWrapper nw = rn.getUsersConnectionCounts().keySet().iterator().next();
-                    ow = netToId.get(nw);
+                Net pnet = routingGraph.getPreservedNet(rn);
+                if (pnet != null) {
+                    Integer pid = netObjToId.get(pnet);
+                    ow = (pid != null) ? pid : M;
+                } else if (ow == null) {
+                    long k = (((long) rn.getTile().getUniqueAddress()) << 32) | (rn.getWireIndex() & 0xFFFFFFFFL);
+                    Integer spOw = sitePinOwnerKey.get(k);
+                    if (spOw != null) {
+                        ow = spOw;
+                    } else if (rn.getIntentCode() == IntentCode.NODE_PINBOUNCE && rn.getUsersConnectionCounts() != null && !rn.getUsersConnectionCounts().isEmpty()) {
+                        NetWrapper nw = rn.getUsersConnectionCounts().keySet().iterator().next();
+                        ow = netToId.get(nw);
+                    }
                 }
                 writeIntLE(out, ow == null ? -1 : ow);
             }
@@ -523,6 +585,13 @@ public class FEMBridge extends RWRoute {
         if (over > 0 && repairPres > 0) {
             presentCongestionFactor = (float) repairPres;
             routingGraph.updatePresentCongestionCosts(presentCongestionFactor);
+            // When GPU-FEM already converged to tiny residual conflicts (<=50), avoid ripping up
+            // thousands of clean critical connections via RWRoute's critReroute!
+            if (over <= 50) {
+                minRerouteCriticality = 1.0f;
+                config.setMinRerouteCriticality(1.0f);
+                config.setReroutePercentage((short) 0);
+            }
         }
     }
 
@@ -551,6 +620,10 @@ public class FEMBridge extends RWRoute {
         for (int i = optStart; i < args.length; i++) {
             if (args[i].startsWith("--repairPres=")) {
                 repairPres = Double.parseDouble(args[i].substring(13));
+            } else if (args[i].equals("--synthTiming")) {
+                synthTiming = true;
+            } else if (args[i].startsWith("--synthReqPs=")) {
+                synthReqPs = Float.parseFloat(args[i].substring(13));
             } else {
                 rw.add(args[i]);
             }
