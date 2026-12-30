@@ -305,7 +305,7 @@ ax_s.text(0.5, -0.27, "(a)", transform=ax_s.transAxes, fontsize=F_LARGE, fontwei
           color=C_BLACK, ha="center", va="top")
 
 # --- Panel (b): Aggregate GeoMean Speedup (physical bar width = 0.147 in) ---
-groups = ["All Legal\n(27 / 24)", "Massive\n(13 / 10)", "Tight Fmax\n(n = 5)"]
+groups = ["All Legal\n(27 / 24)", "Massive\n(13 / 10)", "Tight $F_{\\max}$\n(n = 5)"]
 gm_viv = [gmean(sp_viv), gmean(sp_viv[mass_mask]), gmean(t5_viv)]
 gm_rw = [gmean(sp_rw[leg_all]), gmean(sp_rw[leg_mass]), gmean(t5_rw)]
 gm_cufr = [gmean(sp_cufr[leg_all]), gmean(sp_cufr[leg_mass]), gmean(t5_c8)]

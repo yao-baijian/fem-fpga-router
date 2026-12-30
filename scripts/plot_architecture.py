@@ -141,13 +141,13 @@ ax.plot([p[0] for p in p2_detour], [p[1] for p in p2_detour], color=C_PETROL, lw
 p3 = [pt(1, 6), pt(3, 6), pt(3, 1), pt(5, 1)]
 ax.plot([p[0] for p in p3], [p[1] for p in p3], color=C_MIST_MID, lw=1.15, alpha=0.85, zorder=3.6)
 
-# Pin badges (clean circles sized for F_SMALL)
+# Pin badges (lowercase s_c, t_c matching Sec. 2.1 — zero clash with S_v or T_c!)
 for (px, py), lbl, col in [
-    (pt(0, 5), "$S_1$", C_AMBER),
-    (pt(8, 2), "$T_1$", C_AMBER),
-    (pt(7, 6), "$T_1'$", C_AMBER),
-    (pt(0, 2), "$S_2$", C_PETROL),
-    (pt(8, 5), "$T_2$", C_PETROL),
+    (pt(0, 5), "$s_1$", C_AMBER),
+    (pt(8, 2), "$t_1$", C_AMBER),
+    (pt(7, 6), "$t_1'$", C_AMBER),
+    (pt(0, 2), "$s_2$", C_PETROL),
+    (pt(8, 5), "$t_2$", C_PETROL),
 ]:
     ax.add_patch(Circle((px, py), 0.86, facecolor=col, edgecolor="white", lw=0.8, zorder=6))
     ax.text(px, py, lbl, fontsize=F_SMALL, fontweight="bold", color="white", ha="center", va="center", zorder=7)
@@ -233,7 +233,7 @@ ax.text(64.3, 29.45, "Tier-2: CPU Tail", fontsize=F_MED, fontweight="bold", colo
 for i in range(4):
     cx = 57.2 + i * 1.72
     rbox(cx, 24.45, 1.40, 2.85, fc=C_MIST, ec=C_TEAL, lw=0.75, r=0.22, z=3)
-    ax.text(cx + 0.70, 25.88, f"C{i+1}", fontsize=F_SMALL, fontweight="bold", color=C_BLACK, ha="center", va="center", zorder=4)
+    ax.text(cx + 0.70, 25.88, f"{i+1}", fontsize=F_SMALL, fontweight="bold", color=C_BLACK, ha="center", va="center", zorder=4)
 ax.text(60.55, 22.35, "OpenMP", fontsize=F_SMALL, color=C_BLACK, ha="center")
 
 for i, bh in enumerate([3.0, 2.25, 1.55, 0.95]):
@@ -263,7 +263,7 @@ ax.text(55.3, 15.15, "$S_v$", fontsize=F_SMALL, fontweight="bold", color=C_BLACK
 
 rbox(66.0, 12.5, 5.2, 4.8, fc=C_MIST, ec=C_PETROL, lw=0.85, r=0.4, z=3)
 ax.text(68.6, 15.75, "$\\mu_v \\uparrow$", fontsize=F_MED, fontweight="bold", color=C_BLACK, ha="center", va="center", zorder=4)
-ax.text(68.6, 13.65, "HUS", fontsize=F_SMALL, fontweight="bold", color=C_BLACK, ha="center", va="center", zorder=4)
+ax.text(68.6, 13.65, "AHS", fontsize=F_SMALL, fontweight="bold", color=C_BLACK, ha="center", va="center", zorder=4)
 arrow(64.5, 13.4, 65.9, 14.2, col=C_PETROL, lw=1.05, head=3.6)
 
 arrow(44.75, 21.05, 44.75, 19.75, col=C_PETROL, lw=1.1, head=3.8)
@@ -367,22 +367,30 @@ rbox(76.8, 8.7, 21.8, 4.15, fc=C_MIST, ec=C_PETROL, lw=0.85, r=0.45, z=2)
 ax.text(87.7, 11.45, "Unified FEM2 Bridge", fontsize=F_MED, fontweight="bold", color=C_BLACK, ha="center", va="center")
 ax.text(87.7, 9.65, "Locked start.dcp $\\leftrightarrow$ GPU", fontsize=F_SMALL, color=C_BLACK, ha="center", va="center")
 
-# Bottom Vivado Signoff / Import Card (pure vector Vivado emblem, ZERO experimental results!)
+# Bottom Vivado Signoff / Import Card (authentic AMD Vivado 2023.2 vector mark, ZERO experimental stats)
 arrow(87.7, 8.65, 87.7, 6.95, col=C_PETROL, lw=1.2, head=3.8)
 rbox(76.8, 1.4, 21.8, 5.45, fc="white", ec=C_PETROL, lw=0.95, r=0.5, z=2)
 
-# Clean geometric AMD/Xilinx Vivado folded-V emblem (stylized prism V icon inside rounded tile)
-rbox(78.2, 2.35, 3.65, 3.55, fc="#B91C1C", ec="none", lw=0, r=0.45, z=3)
-# White geometric folded V-ribbon mark
-v_left = Polygon([[78.88, 5.15], [79.55, 5.15], [80.22, 3.15], [79.68, 3.15]],
-                 closed=True, facecolor="white", edgecolor="none", zorder=4)
-v_right = Polygon([[81.18, 5.15], [80.52, 5.15], [79.88, 3.15], [80.42, 3.15]],
-                  closed=True, facecolor="#FCA5A5", edgecolor="none", zorder=4)
-v_tip = Polygon([[79.68, 3.15], [80.42, 3.15], [80.05, 2.72]],
-                closed=True, facecolor="white", edgecolor="none", zorder=5)
-ax.add_patch(v_left)
-ax.add_patch(v_right)
-ax.add_patch(v_tip)
+# Authentic AMD Vivado geometric arrow mark (1:1 aspect ratio, pure vector polygons in crisp black)
+ax0, ay0, sz = 78.35, 2.46, 3.32
+amd_tr = Polygon([
+    [ax0 + 0.00 * sz, ay0 + 1.00 * sz],
+    [ax0 + 1.00 * sz, ay0 + 1.00 * sz],
+    [ax0 + 1.00 * sz, ay0 + 0.00 * sz],
+    [ax0 + 0.72 * sz, ay0 + 0.28 * sz],
+    [ax0 + 0.72 * sz, ay0 + 0.72 * sz],
+    [ax0 + 0.28 * sz, ay0 + 0.72 * sz],
+], closed=True, facecolor=C_BLACK, edgecolor="none", zorder=4)
+amd_bl = Polygon([
+    [ax0 + 0.00 * sz, ay0 + 0.00 * sz],
+    [ax0 + 0.00 * sz, ay0 + 0.39 * sz],
+    [ax0 + 0.28 * sz, ay0 + 0.67 * sz],
+    [ax0 + 0.28 * sz, ay0 + 0.28 * sz],
+    [ax0 + 0.67 * sz, ay0 + 0.28 * sz],
+    [ax0 + 0.39 * sz, ay0 + 0.00 * sz],
+], closed=True, facecolor=C_BLACK, edgecolor="none", zorder=4)
+ax.add_patch(amd_tr)
+ax.add_patch(amd_bl)
 
 ax.text(83.0, 4.95, "AMD Vivado", fontsize=F_MED, fontweight="bold", color=C_BLACK, ha="left", va="center")
 ax.text(83.0, 3.10, "DCP Import & STA Signoff", fontsize=F_SMALL, color=C_BLACK, ha="left", va="center")
