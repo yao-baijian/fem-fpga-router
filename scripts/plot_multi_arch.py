@@ -2,11 +2,10 @@
 """Generate standardized 1x2 Multi-Architecture Figure 4 for GPU-FEMRoute (ICCAD 2027).
 Reads directly from single-source-of-truth docs/data/p0_master_results.json (unified v18e binary).
 Strict visual unity rules across ALL figures (Figs. 1-4):
-  - Fixed width 10.5 in, height 3.15 in (exact match to Figure 3!)
-  - Linux Libertine O serif + STIX math (matching ACM acmart body font 1:1)
-  - Bare (a), (b) centered directly beneath each subplot (no titles inside image)
-  - Identical physical bar width (0.147 in) across Fig. 3(b), Fig. 4(a), and Fig. 4(b) with white edges
-  - Zero process-node prefixes (no 20/16/7 nm); shows BOTH Versal V80 TD & NTD cleanly
+  - Fixed width 10.5 in, height 3.15 in (exact match to Figure 3)
+  - Strictly 3 unified font sizes: F_LARGE=12.0, F_MED=9.5, F_SMALL=7.8
+  - Pure black (#000000) for all text across both panels
+  - Identical physical bar width (0.147 in) across Fig. 3(b), Fig. 4(a), and Fig. 4(b)
 """
 import json
 import math
@@ -27,27 +26,27 @@ def gmean(xs):
     return math.exp(sum(math.log(x) for x in xs) / len(xs))
 
 
-F_SUB = 12.0
-F_LBL = 11.0
-F_TICK = 9.8
-F_LEG = 9.5
-F_ANN = 8.4
+F_LARGE = 12.0   # (a), (b)
+F_MED   = 9.5    # axis labels, tick labels, legends
+F_SMALL = 7.8    # bar-top values, annotations
+C_BLACK = "#000000"
 
 plt.rcParams.update({
     "font.family": "serif",
     "font.serif": ["Linux Libertine O", "Libertinus Serif", "Times New Roman", "DejaVu Serif"],
     "mathtext.fontset": "stix",
-    "font.size": F_TICK,
-    "axes.labelsize": F_LBL,
-    "xtick.labelsize": F_TICK,
-    "ytick.labelsize": F_TICK,
+    "font.size": F_MED,
+    "axes.labelsize": F_MED,
+    "xtick.labelsize": F_MED,
+    "ytick.labelsize": F_MED,
     "axes.spines.top": False,
     "axes.spines.right": False,
-    "axes.edgecolor": "#475569",
+    "axes.edgecolor": "#334155",
     "axes.linewidth": 0.8,
-    "xtick.color": "#1E293B",
-    "ytick.color": "#1E293B",
-    "text.color": "#0F172A",
+    "xtick.color": C_BLACK,
+    "ytick.color": C_BLACK,
+    "axes.labelcolor": C_BLACK,
+    "text.color": C_BLACK,
 })
 
 C_US = "#7A8D9B"       # VCU108 (UltraScale)
@@ -107,32 +106,31 @@ for (col_idx, color, lbl), off in zip(series_meta, offsets):
             ax_a.plot([cx - 0.07, cx + 0.07], [CAP_A - 2.6, CAP_A - 1.4], color="white", lw=1.7, zorder=5)
             ax_a.plot([cx - 0.07, cx + 0.07], [CAP_A - 1.4, CAP_A - 0.2], color="white", lw=1.7, zorder=5)
             ax_a.text(cx, CAP_A + 0.7, f"{v:.1f}×", ha="center", va="bottom",
-                      fontsize=F_ANN - 0.7, color=C_V80_TD, fontweight="bold", zorder=6)
+                      fontsize=F_SMALL, color=C_BLACK, fontweight="bold", zorder=6)
         elif v > 0:
             ax_a.text(cx, v + 0.65, f"{v:.1f}×", ha="center", va="bottom",
-                      fontsize=F_ANN - 0.7,
-                      color=C_V80_TD if col_idx == 4 else "#1E293B",
+                      fontsize=F_SMALL, color=C_BLACK,
                       fontweight="bold" if col_idx == 4 else "normal")
         else:
             ax_a.text(cx, 0.9, "n/a*", ha="center", va="bottom",
-                      fontsize=F_ANN - 0.9, style="italic", color="#64748B")
+                      fontsize=F_SMALL, style="italic", color=C_BLACK)
 
 ax_a.axhline(1.0, color="#64748B", linestyle="--", linewidth=0.8, zorder=2)
 ax_a.set_xlim(-0.52, 4.52)
 ax_a.set_xticks(x)
-ax_a.set_xticklabels([r[0] for r in BENCH_SP], fontsize=F_TICK - 0.2)
+ax_a.set_xticklabels([r[0] for r in BENCH_SP], fontsize=F_MED)
 ax_a.set_ylabel("Speedup vs. Vivado 2023.2 (×)")
-ax_a.set_ylim(0, 46.5)
+ax_a.set_ylim(0, 46.8)
 ax_a.set_yticks([0, 10, 20, 30, 40])
 ax_a.set_yticklabels(["0", "10×", "20×", "30×", "40×"])
 ax_a.grid(axis="y", linestyle="-", color=C_GRID, linewidth=0.55, zorder=1)
 ax_a.legend(loc="upper center", bbox_to_anchor=(0.56, 1.00), ncol=2, frameon=True, facecolor="white", edgecolor=C_GRID,
-            framealpha=0.94, fontsize=F_LEG - 0.6, handlelength=1.1, handletextpad=0.4,
-            columnspacing=0.85, borderpad=0.32)
-ax_a.text(0.5, -0.32, "(a)", transform=ax_a.transAxes, fontsize=F_SUB, fontweight="bold",
-          color="#0F172A", ha="center", va="top")
+            framealpha=0.94, fontsize=F_MED, handlelength=1.1, handletextpad=0.4,
+            columnspacing=0.85, borderpad=0.30)
+ax_a.text(0.5, -0.32, "(a)", transform=ax_a.transAxes, fontsize=F_LARGE, fontweight="bold",
+          color=C_BLACK, ha="center", va="top")
 
-# --- Panel (b): Aggregate GeoMean Speedup Across Architectures (both V80 TD & NTD!) ---
+# --- Panel (b): Aggregate GeoMean Speedup Across Architectures (both V80 TD & NTD) ---
 arch_labels = [
     "VCU108\nUS\n(n=4)",
     "U50\n2-SLR\n(n=5)",
@@ -146,16 +144,16 @@ arch_colors = [C_US, C_U50, C_ZCU, C_V80_TD, C_V80]
 xb = np.arange(len(arch_vals))
 w_b = 0.228
 bars_b = ax_b.bar(xb, arch_vals, width=w_b, color=arch_colors, edgecolor="white", linewidth=0.9, zorder=3)
-for bar, val, col in zip(bars_b, arch_vals, arch_colors):
+for bar, val in zip(bars_b, arch_vals):
     ax_b.text(bar.get_x() + bar.get_width() / 2, val + 0.65, f"{val:.1f}×",
-              ha="center", va="bottom", fontsize=F_ANN - 0.2, fontweight="bold", color=col)
+              ha="center", va="bottom", fontsize=F_SMALL, fontweight="bold", color=C_BLACK)
 
 ax_b.axhline(1.0, color="#64748B", linestyle="--", linewidth=0.8, zorder=2)
 ax_b.set_xlim(-0.58, 4.58)
 ax_b.set_xticks(xb)
-ax_b.set_xticklabels(arch_labels, fontsize=F_TICK - 0.8)
+ax_b.set_xticklabels(arch_labels, fontsize=F_SMALL)
 ax_b.set_ylabel("GeoMean Speedup (×)")
-ax_b.set_ylim(0, 36.5)
+ax_b.set_ylim(0, 36.8)
 ax_b.set_yticks([0, 10, 20, 30])
 ax_b.set_yticklabels(["0", "10×", "20×", "30×"])
 ax_b.grid(axis="y", linestyle="-", color=C_GRID, linewidth=0.55, zorder=1)
@@ -164,16 +162,13 @@ ax_b.legend(handles=[
     Patch(facecolor=C_V80_TD, edgecolor="white", label="Versal V80 TD"),
     Patch(facecolor=C_V80, edgecolor="white", label="Versal V80 NTD"),
 ], loc="upper left", frameon=True, facecolor="white", edgecolor=C_GRID, framealpha=0.94,
-   fontsize=F_LEG - 0.7, handlelength=1.05, handletextpad=0.4, borderpad=0.30, labelspacing=0.22)
-ax_b.text(0.5, -0.32, "(b)", transform=ax_b.transAxes, fontsize=F_SUB, fontweight="bold",
-          color="#0F172A", ha="center", va="top")
+   fontsize=F_MED, handlelength=1.05, handletextpad=0.4, borderpad=0.28, labelspacing=0.20)
+ax_b.text(0.5, -0.32, "(b)", transform=ax_b.transAxes, fontsize=F_LARGE, fontweight="bold",
+          color=C_BLACK, ha="center", va="top")
 
 fig.subplots_adjust(left=0.068, right=0.992, top=0.975, bottom=0.245)
 out_dir = f"{ROOT}/docs/figures"
 os.makedirs(out_dir, exist_ok=True)
 plt.savefig(f"{out_dir}/multi_arch_comparison.png", dpi=300, bbox_inches="tight", pad_inches=0.04)
 plt.savefig(f"{out_dir}/multi_arch_comparison.pdf", bbox_inches="tight", pad_inches=0.04)
-print(
-    f"SAVED Figure 4 (v18e)! VCU={gm_vcu:.2f}x U50={gm_u50:.2f}x ZCU={gm_zcu:.2f}x "
-    f"V80_TD={gm_v80_td:.2f}x V80_NTD={gm_v80_nt:.2f}x"
-)
+print("Saved Figure 4 (black text, strictly 3 font sizes)!")
