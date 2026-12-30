@@ -33,7 +33,21 @@ V80_5 = ["v80_or1200", "v80_bgm", "v80_rocket4_med", "v80_lstm", "v80_lu32pe"]
 ABL4 = ["biriscv", "lu32pe", "mcml", "rocket2"]
 ABL_P0 = ["noMix", "noShare", "frozenPool", "jacobi", "noCritOrder", "noPushAside"]
 ABL_P1 = ["poolK1", "poolK2", "noHUS", "exactGrad", "quadLoss"]
+ABL_V18E = ["noPushAside", "noAHS", "noMix", "jacobi", "poolK1", "exactGrad", "frozenPool", "noShare", "quadLoss"]
 VIV8T_5 = ["biriscv", "dla_small", "rocket4_med", "lu32pe", "gemm_layer"]
+PLACE7 = [
+    "biriscv_p_Quick",
+    "dla_small_p_Quick",
+    "dla_small_p_ExtraNetDelay_high",
+    "lu32pe_p_Quick",
+    "lu32pe_p_ExtraNetDelay_high",
+    "rocket4_med_p_Quick",
+    "rocket4_med_p_ExtraNetDelay_high",
+]
+ISPD2 = ["ispd_ex1_dp", "ispd_ex1_viv"]
+OMP6 = ["biriscv", "rocket4_med", "lu32pe", "mcml", "lu64pe", "gemm_layer"]
+XEON3 = ["biriscv", "lu32pe", "rocket4_med"]
+LOGDIR = f"{W}/runs/v18e_closure_logs"
 
 
 def gmean(xs):
@@ -314,7 +328,12 @@ master = {
     "v80_ntd": {},
     "v80_td": {},
     "ablations": {},
+    "ablations_v18e": {},
     "vivado_8t": {},
+    "xeon_scale": {},
+    "omp_scale": {},
+    "placement_v18e": {},
+    "ispd_v18e": {},
 }
 
 for b in ZCU27:
@@ -328,15 +347,31 @@ for b in ZCU27:
     }
 
 for b in TIGHT5:
+    rw_t = find_baseline(f"{b}_tight", "rw") or {}
+    cu_t = find_baseline(f"{b}_tight", "cufr8") or {}
+    # Overlay fresh idle Route design timing (verified bit-identical WL)
+    rw_idle = parse_cpu_run(f"{W}/runs/p0_tight_idle_rw1_nogcpin_{b}")
+    if rw_idle and rw_idle.get("route_design_s") is not None:
+        rw_t = dict(rw_t)
+        rw_t["route_design_s"] = rw_idle["route_design_s"]
+        if rw_idle.get("wall_s") is not None:
+            rw_t["idle_wall_s"] = rw_idle["wall_s"]
+    cu_idle = parse_cpu_run(f"{W}/runs/p0_tight_idle_cufr8_{b}")
+    if cu_idle and cu_idle.get("route_design_s") is not None:
+        cu_t = dict(cu_t)
+        cu_t["route_design_s"] = cu_idle["route_design_s"]
+        if cu_idle.get("wall_s") is not None:
+            cu_t["idle_wall_s"] = cu_idle["wall_s"]
     master["tight5"][b] = {
         "relaxed_v18e": master["zcu27"][b]["gpu_v18e"],
         "tight_v18e": parse_gpu_run(f"{W}/runs/v18e_{b}_tight", f"{b}_tight"),
+        "tight_req_v18e": parse_gpu_run(f"{W}/runs/v18e_cls_idle_tightreq_{b}_tight", f"{b}_tight"),
         "relaxed_v18d": master["zcu27"][b]["gpu_v18d"],
         "tight_v18d": parse_gpu_run(f"{W}/runs/v18d_{b}_tight", f"{b}_tight"),
         "relaxed_v16b": master["zcu27"][b]["gpu_v16b"],
         "tight_v16b": parse_gpu_run(f"{W}/runs/p0_v16b_{b}_tight", f"{b}_tight"),
-        "tight_rw": find_baseline(f"{b}_tight", "rw"),
-        "tight_cufr8": find_baseline(f"{b}_tight", "cufr8"),
+        "tight_rw": rw_t,
+        "tight_cufr8": cu_t,
         "tight_vivado": parse_vivado_ref(f"{b}_tight"),
     }
 
@@ -384,10 +419,66 @@ for b in ABL4:
     for v in ABL_P1:
         master["ablations"][b][v] = parse_gpu_run(f"{W}/runs/p1_abl_{b}_{v}", b)
 
+    master["ablations_v18e"][b] = {"full": master["zcu27"][b]["gpu_v18e"]}
+    for v in ABL_V18E:
+        rec = parse_gpu_run(f"{W}/runs/v18e_cls_abl_{b}_{v}", b) or {}
+        lp = f"{LOGDIR}/abl_{b}_{v}.log"
+        if os.path.exists(lp):
+            t = open(lp).read()
+            m1 = re.search(r"GPU_FEM_DONE over=(\d+) overNodes=(\d+) cpd=([0-9.]+) solve_s=([0-9.]+)", t)
+            m2 = re.findall(r"total_solve_s=([0-9.]+)", t)
+            m3 = re.search(r"GPU_POLISH fem_over=(\d+) final_over=(\d+)", t)
+            if m1:
+                rec.setdefault("fem_over", int(m1.group(1)))
+                rec.setdefault("final_over", int(m3.group(2)) if m3 else int(m1.group(1)))
+                rec.setdefault("gpu_total_s", float(m2[-1]) if m2 else float(m1.group(4)))
+            else:
+                mr = re.findall(r"GPU_FEM round=(\d+).*over=(\d+)", t)
+                if mr:
+                    rec["diverged"] = True
+                    rec["last_round"] = int(mr[-1][0])
+                    rec["fem_over"] = int(mr[-1][1])
+        master["ablations_v18e"][b][v] = rec
+
 for b in VIV8T_5:
     master["vivado_8t"][b] = {
         "vivado_4t": master["zcu27"][b]["vivado"],
         "vivado_8t": parse_vivado_8t(b),
+    }
+
+for b in XEON3:
+    master["xeon_scale"][b] = {
+        "rw1t": parse_cpu_run(f"{W}/runs/p0_xeon_scale/rw1_{b}_t1"),
+        "gpu_v18e": master["zcu27"][b]["gpu_v18e"],
+    }
+    for t in (1, 2, 4, 8, 16):
+        master["xeon_scale"][b][f"cufr_{t}t"] = parse_cpu_run(f"{W}/runs/p0_xeon_scale/cufr_{b}_t{t}")
+
+for b in OMP6:
+    rec = {}
+    for tag in ("idle_omp8", "idle_omp48", "omp8", "omp48"):
+        lp = f"{LOGDIR}/{tag}_{b}.log"
+        if os.path.exists(lp):
+            t = open(lp).read()
+            m = re.findall(r"total_solve_s=([0-9.]+)", t)
+            if m:
+                rec[tag] = float(m[-1])
+    master["omp_scale"][b] = rec
+
+for b in PLACE7:
+    master["placement_v18e"][b] = {
+        "gpu_v18e": parse_gpu_run(f"{W}/runs/v18e_cls_extra_{b}", b),
+        "rwroute": find_baseline(b, "rw"),
+        "cufr8": find_baseline(b, "cufr8"),
+        "vivado": parse_vivado_ref(b),
+    }
+
+for b in ISPD2:
+    master["ispd_v18e"][b] = {
+        "gpu_v18e": parse_gpu_run(f"{W}/runs/v18e_cls_extra_{b}", b),
+        "rwroute": find_baseline(b, "rw"),
+        "cufr8": find_baseline(b, "cufr8"),
+        "vivado": parse_vivado_ref(b),
     }
 
 with open(f"{OUT_DIR}/p0_master_results.json", "w") as f:

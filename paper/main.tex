@@ -8,11 +8,12 @@
 \acmDOI{}
 \acmISBN{}
 
-% Prevent overfull lines on long monospace identifiers and inline math in 2-column ACM layout
-\emergencystretch=2.2em
-\tolerance=1200
+% Clean line breaking without ugly mid-identifier or mid-name splits
+\emergencystretch=1.8em
+\tolerance=1600
 \let\origunderscore\_
-\renewcommand{\_}{\origunderscore\allowbreak}
+\renewcommand{\_}{\origunderscore\penalty600\relax}
+\hyphenation{FEMRoute RWRoute Vivado CUFR DiffRouter DREAMPlaceFPGA RapidWright PathFinder}
 
 \usepackage{algorithmic}
 \usepackage{algorithm}
@@ -22,10 +23,11 @@
 \usepackage{enumitem}
 \setlist{itemsep=1pt, parsep=0pt, topsep=2pt}
 
-\newcommand{\tool}{\textsc{GPU-FEMRoute}}
-\newcommand{\rw}{\textsc{RWRoute}}
-\newcommand{\cufr}{\textsc{CUFR}}
-\newcommand{\viv}{\textsc{Vivado}}
+\newcommand{\tool}{\mbox{\textsc{FEMRoute}}}
+\newcommand{\rw}{\mbox{\textsc{RWRoute}}}
+\newcommand{\cufr}{\mbox{\textsc{CUFR}}}
+\newcommand{\viv}{\mbox{\textsc{Vivado}}}
+\DeclareRobustCommand{\ver}[1]{\mbox{\texttt{#1}}}
 % Highlight experimental slots in blue so future version reruns can be swapped cleanly;
 % switch to \newcommand{\expval}[1]{#1} for camera-ready black.
 \newcommand{\expval}[1]{\textcolor{blue!70!black}{#1}}
@@ -48,7 +50,7 @@
 
 \begin{document}
 
-\title{\tool: Timing-Driven Detailed FPGA Routing via Variational Free-Energy Minimization}
+\title{\tool: Timing-Driven Mean-Field FPGA Routing on GPUs}
 
 \author{Anonymous Author(s)}
 \affiliation{%
@@ -58,7 +60,7 @@
 
 % ============================================================================
 \begin{abstract}
-Detailed routing dominates commercial FPGA compilation time because sequential PathFinder updates mutate shared wire occupancies, while spatial-partitioning routers saturate on multicore CPUs. We present \tool, a timing-driven GPU router that replaces sequential rip-up with a continuous relaxation over small per-connection path simplices ($K \le 6$). Coupling candidate paths through exact expected pairwise cross-net overlaps makes A* path pricing 100\% read-only and lock-free. Meanwhile, criticality-modulated annealing freezes critical connections early and lets slack-rich nets yield smoothly. A single frozen binary encodes UltraScale, 1/2-SLR UltraScale+, and Versal ACAP legality, achieving \expval{100\%} signal legality within \expval{2.78\,GB} GPU VRAM across \expval{41} commercial benchmarks (up to \expval{1.04M} connections) independently audited by \viv{} 2023.2 with zero assist. Across all \expval{41} designs, \tool{} achieves \expval{$8.88\times$} geometric-mean (GeoMean) solver speedup (\expval{$3.29\times$} end-to-end) over 4-thread \viv{} (\expval{$6.99\times$} over 8-thread \viv{}), \expval{$7.14\times$} over \rw{} and \expval{$3.56\times$} over 8-thread \cufr{} on the \expval{38} mutually legal designs, plus \expval{5/5} TNS wins on tight-clock $F_{\max}$ stress circuits.
+Detailed routing dominates commercial FPGA compilation time because sequential PathFinder updates mutate shared wire occupancies, while spatial-partitioning routers saturate on multicore CPUs. We present \tool, a timing-driven mean-field GPU router that replaces sequential rip-up with continuous relaxation over compact path simplices of up to six candidates per connection. Coupling candidate paths through exact expected pairwise cross-net overlaps makes A* path pricing 100\% read-only and lock-free, while criticality-modulated annealing freezes critical connections early and lets slack-rich nets yield smoothly. A single frozen binary encodes UltraScale, 1/2-SLR UltraScale+, and Versal ACAP legality, achieving \expval{100\%} signal legality within \expval{2.78\,GB} GPU VRAM across \expval{41} commercial benchmarks scaling to \expval{1.04M} connections, all independently audited by \viv{} 2023.2 with zero assist. Under matched solver-only timing excluding checkpoint I/O for every router, \tool{} achieves \expval{$8.76\times$} geometric-mean speedup over 4-thread \viv{} across all \expval{41} designs, \expval{$8.88\times$} with Versal NTD, and \expval{$6.99\times$} over 8-thread \viv{} on a 5-design representative subset. Across the \expval{38} mutually legal designs, it delivers \expval{$5.93\times$} speedup over \rw{} and \expval{$2.77\times$} over 8-thread \cufr{}, alongside \expval{5/5} TNS wins on tight-clock $F_{\max}$ stress circuits.
 \end{abstract}
 
 \begin{CCSXML}
@@ -79,7 +81,7 @@ Detailed routing dominates commercial FPGA compilation time because sequential P
 \ccsdesc[500]{Hardware~Wire routing}
 \ccsdesc[300]{Hardware~Hardware accelerators}
 
-\keywords{FPGA detailed routing, GPU acceleration, variational free-energy minimization, timing-driven routing, column generation, Versal ACAP}
+\keywords{FPGA detailed routing, GPU acceleration, free-energy minimization, timing-driven routing, column generation, Versal ACAP}
 
 \maketitle
 
@@ -91,47 +93,47 @@ Detailed routing is the dominant runtime bottleneck in modern FPGA CAD flows~\ci
 
 Most industrial and open-source FPGA routers---including VPR/AIR~\cite{betz1997vpr,murray2020air}, \texttt{nextpnr}~\cite{shah2019nextpnr}, commercial \viv{}~\cite{amd2023vivado}, and RapidWright's \rw{}~\cite{wang2022rwroute}---follow PathFinder's negotiated-congestion loop~\cite{mcmurchie1995pathfinder}. Because PathFinder rips up and reroutes connections sequentially while mutating shared wire occupancies, scaling to GPUs hits three obstacles:
 \begin{enumerate}
-    \item[(i)] \emph{Sequential bottlenecks and partition saturation.} Fine-grained occupancy mutations block concurrent routing of overlapping bounding boxes. Spatial-partitioning routers such as \cufr{}~\cite{zang2024cufr} expose CPU parallelism via a Recursive Partitioning Tree (RPTT), yet cross-partition nets serialize at the root: under \texttt{taskset} pinning (Section~\ref{sec:ablation}), \cufr{} caps at \expval{$1.32\times$--$2.75\times$} by 8--16 cores.
+    \item[(i)] \emph{Sequential bottlenecks and partition saturation.} Fine-grained occupancy mutations block concurrent routing of overlapping bounding boxes. Spatial-partitioning routers such as \cufr{}~\cite{zang2024cufr} expose CPU parallelism via a Recursive Partitioning Tree (RPTT), yet cross-partition nets serialize at the root: pinned to homogeneous physical Xeon cores (Section~\ref{sec:ablation}), \cufr{} caps at \expval{$1.27\times$--$2.12\times$} across 1--16 cores.
     \item[(ii)] \emph{Parallel oscillation and timing collapse.} Na\"ive synchronous discrete rip-up swaps competing routes in lockstep without clearing congestion, while sharp late-round penalties eject deep DSP and carry chains off fast tracks.
-    \item[(iii)] \emph{Cross-architecture portability.} Commercial fabrics span UltraScale, multi-SLR UltraScale+, and Versal ACAPs~\cite{amd2023versal}. Recent GPU routing (\textsc{DiffRouter}~\cite{gao2026diffrouter}) targets non-timing-driven UltraScale fabrics, whereas RapidWright timing tables were historically UltraScale+-only (adding Versal timing in \texttt{v2026.2.0-beta}, hereafter \texttt{v2026.2}).
+    \item[(iii)] \emph{Cross-architecture portability.} Commercial fabrics span UltraScale, multi-SLR UltraScale+, and Versal ACAPs~\cite{amd2023versal}. Recent GPU routing in \textsc{DiffRouter}~\cite{gao2026diffrouter} targets non-timing-driven UltraScale fabrics, whereas RapidWright timing tables were historically UltraScale+-only before adding Versal timing in \texttt{v2026.2.0-beta}, hereafter \ver{v2026.2}.
 \end{enumerate}
 
 \paragraph{Key Intuition: Why Path Probabilities Unlock Parallel Routing}
-Consider a running example (Fig.~\ref{fig:arch}(a)): a timing-critical Net~1 ($s_1 \to \{t_1, t_1'\}$) and a slack-rich Net~2 ($s_2 \to t_2$) contend for a shared wire $v$. Under discrete parallel updates, both nets either collide on $v$ or swap detours in lockstep. If each connection instead maintains a probability distribution over a small pool of candidate paths ($K \le 6$), both nets can split probability across $v$ and alternative detours---say occupying $v$ with probability $0.5$ each. All connections can then search for new paths concurrently against one frozen occupancy field without locks. Crucially, standard excess penalties such as $(S_v - 1)_+^2$ vanish at expected occupancy $S_v = 0.5 + 0.5 = 1$, giving zero gradient to separate the two nets. Our exact pairwise-conflict expectation instead measures the true conflict probability ($0.5 \times 0.5 = 0.25$) with non-zero partial derivative ($0.5$). Cooling Net~1 at a lower effective temperature than Net~2 then locks Net~1 onto the direct track while Net~2 yields smoothly to its detour.
+Consider the running example in Fig.~\ref{fig:arch}(a), where timing-critical Net~1 ($s_1 \to \{t_1, t_1'\}$) and slack-rich Net~2 ($s_2 \to t_2$) share a switchbox fabric. Net~1's two branches share trunk wire $u$ without self-conflict, and below the branch point only branch $s_1 \to t_1$ contends with Net~2 on wire $v$. Under discrete parallel updates, both nets either collide on $v$ or swap detours in lockstep. If each connection instead maintains a probability distribution over a small candidate pool of size $K \le 6$, each net can occupy $v$ fractionally, say with net-level probability $q_{1,v} = q_{2,v} = 0.5$, matching the single crossing branch's marginal. All connections can then search for new paths concurrently against one frozen occupancy field without locks. Crucially, standard excess penalties such as $(S_v - 1)_+^2$ vanish at expected occupancy $S_v = 0.5 + 0.5 = 1$, leaving zero gradient to separate the two nets. Our exact pairwise-conflict expectation instead measures the true conflict probability $0.5 \times 0.5 = 0.25$ with non-zero partial derivative $0.5$. Cooling Net~1 at a lower effective temperature than Net~2 then locks Net~1 onto the direct track while Net~2 yields smoothly to its detour.
 
-Built on variational Free-Energy Minimization (FEM)~\cite{shen2025fem}, \tool{} realizes this idea with three contributions:
+Built on variational Free-Energy Minimization~\cite{shen2025fem}, \tool{} realizes this idea with three contributions:
 \begin{itemize}
-    \item \emph{Pairwise-conflict mean-field routing:} Compact ($K \le 6$) path simplices with exact pairwise cross-net expectations and a sharing-aware surrogate enable lock-free parallel pricing, criticality-ordered updates, and adaptive historical scaling (AHS).
+    \item \emph{Pairwise-conflict mean-field routing:} Compact path simplices with $K \le 6$, exact pairwise cross-net expectations, and a sharing-aware surrogate enable lock-free parallel pricing, criticality-ordered updates, and adaptive historical scaling.
     \item \emph{Heterogeneous engine and legalization:} Parallel GPU path pricing paired with a lightweight CPU tail fallback, three-layer legalization, and transactional push-aside polish.
-    \item \emph{Unified multi-architecture bridge:} One portable solver covering UltraScale, 1/2-SLR UltraScale+, and Versal ACAP legality, plus a zero-leakage frozen-constant timing builder.
+    \item \emph{Unified multi-architecture bridge:} One portable solver covering UltraScale, 1/2-SLR UltraScale+, and Versal ACAP legality, plus a zero-leakage frozen-constant timing interface for architectures lacking bundled vendor delay tables.
 \end{itemize}
 
-Verified by \viv{} 2023.2 with zero assist across \expval{41} benchmarks, one frozen binary achieves \expval{100\%} legality within \expval{2.78\,GB} VRAM---including 1M-connection and 8-core RISC-V circuits where \rw{} and \cufr{} fail---delivering \expval{$8.88\times$} GeoMean solver speedup (\expval{$3.29\times$} end-to-end) over 4-thread \viv{} (\expval{$6.99\times$} vs.\ 8-thread \viv{}), \expval{$7.14\times$} vs.\ \rw{}, and \expval{$3.56\times$} vs.\ 8-thread \cufr{} across \expval{38} mutually legal designs.
+Verified by \viv{} 2023.2 with zero assist across \expval{41} main-suite benchmarks, one frozen binary achieves \expval{100\%} legality within \expval{2.78\,GB} VRAM---including 1M-connection and 8-core RISC-V circuits where \rw{} and \cufr{} fail. Under matched solver-only timing, it delivers geometric-mean speedups of \expval{$8.76\times$} over 4-thread \viv{}, \expval{$8.88\times$} with Versal NTD, \expval{$3.11\times$} end-to-end, and \expval{$6.99\times$} vs.\ 8-thread \viv{} on a 5-design subset, alongside \expval{$5.93\times$} vs.\ \rw{} and \expval{$2.77\times$} vs.\ 8-thread \cufr{} across \expval{38} mutually legal designs.
 
 % ============================================================================
 \section{Problem Formulation and Motivation}
 \label{sec:problem}
 
-\subsection{Commercial FPGA Detailed Routing Model}
-A commercial FPGA fabric is modeled as a directed Routing Resource Graph (RRG) $G = (V, E)$. Vertices $v \in V$ represent physical wire segments (from local bounce and input-mux tracks to \emph{double}, \emph{quad}, \emph{long}, and inter-die \emph{Super Long Line} tracks), and directed edges $(u, v) \in E$ represent programmable interconnect points (PIPs). RapidWright~\cite{lavin2018rapidwright} classifies each wire into 16 accessibility categories (\emph{non-local}, \emph{local east/west/both}, \emph{exclusive-sink}, \emph{Laguna north/southbound leads}, and \emph{Super Long Lines}), alongside Versal \emph{interface}, \emph{bounce/common-node}, and \emph{SLL-input} legality rules.
+\subsection{FPGA Routing Model}
+A commercial FPGA fabric is modeled as a directed Routing Resource Graph $G = (V, E)$, or RRG. Vertices $v \in V$ represent physical wire segments ranging from local bounce and input-mux tracks to \emph{double}, \emph{quad}, \emph{long}, and inter-die \emph{Super Long Line} tracks, while directed edges $(u, v) \in E$ represent programmable interconnect points, or PIPs. RapidWright~\cite{lavin2018rapidwright} classifies wires into 16 accessibility categories---\emph{non-local}, \emph{local east/west/both}, \emph{exclusive-sink}, \emph{Laguna north/southbound leads}, and \emph{Super Long Lines}---alongside Versal \emph{interface}, \emph{bounce/common-node}, and \emph{SLL-input} legality rules.
 
-A placed, pin-locked netlist comprises multi-terminal nets $\mathcal{M}$ and $C = |\mathcal{C}|$ source-to-sink connections $\mathcal{C} = \bigcup_{i \in \mathcal{M}} \mathcal{N}_i$. Each connection $c = (s_c, t_c, i_c)$ links driver node $s_c$ to sink node $t_c$ (or an equivalent alternate sink pin) of net $i_c \in \mathcal{M}$. A legal routing selects a directed $s_c \to t_c$ path $P_c \subseteq V$ for every $c \in \mathcal{C}$ so that at most one distinct net occupies each wire $v \in V$:
+A placed, pin-locked netlist comprises multi-terminal nets $\mathcal{M}$ and $C = |\mathcal{C}|$ source-to-sink connections $\mathcal{C} = \bigcup_{i \in \mathcal{M}} \mathcal{N}_i$. Each connection $c = (s_c, t_c, i_c)$ links driver node $s_c$ to sink node $t_c$, or an equivalent alternate sink pin, of net $i_c \in \mathcal{M}$. A legal routing selects a directed $s_c \to t_c$ path $P_c \subseteq V$ for every $c \in \mathcal{C}$ so that at most one distinct net occupies each wire $v \in V$:
 \begin{equation}
     \mathrm{occ}_v = \sum_{i \in \mathcal{M}} \mathbb{I}\!\left(\exists c \in \mathcal{N}_i : v \in P_c\right) \le 1, \quad \forall v \in V.
     \label{eq:legality}
 \end{equation}
-Multiple connections $c, c' \in \mathcal{N}_i$ of the \emph{same} net may share wire $v$ without conflict, forming a Steiner tree (as $s_1 \to t_1$ and $s_1 \to t_1'$ do in Fig.~\ref{fig:arch}(a)).
+Multiple connections $c, c' \in \mathcal{N}_i$ of the \emph{same} net may share wire $v$ without conflict, forming a Steiner tree as $s_1 \to t_1$ and $s_1 \to t_1'$ do in Fig.~\ref{fig:arch}(a).
 
-\subsection{Timing Graph and Criticality}
-To optimize frequency $F_{\max}$, a directed acyclic Timing Graph $G_T = (V_T, E_T)$ connects registers and primary I/Os through combinational logic delays and connection path delays $D(P_c)$. Static Timing Analysis (STA) computes arrival times $a(u)$, required times $r(u)$ against $R_{\mathrm{norm}} = \max(\mathrm{CPD},\, T_{\text{clk}})$ where $\mathrm{CPD} = \max_u a(u)$, edge slack $\mathrm{slack}_e = r(\mathrm{dst}_e) - a(\mathrm{src}_e) - d_e$, and connection criticality (matching \rw{}):
+\subsection{Timing and Criticality}
+To optimize frequency $F_{\max}$, a directed acyclic timing graph $G_T$ links registers and I/Os through combinational logic delays and connection path delays $D(P_c)$. Static Timing Analysis, or STA, computes critical-path delay $\mathrm{CPD}$ and each connection's minimum edge slack $\mathrm{slack}_c$ against clock period $T_{\text{clk}}$, assigning \rw{}'s cubic criticality:
 \begin{equation}
-    \mathrm{crit}_c = \max_{e \in E_T(c)} \mathrm{crit}_{\max}\cdot \max\!\left(0,\; 1 - \frac{\mathrm{slack}_e}{R_{\mathrm{norm}}}\right)^{\gamma},
+    \mathrm{crit}_c = 0.99 \cdot \max\!\left(0,\; 1 - \frac{\mathrm{slack}_c}{\max(\mathrm{CPD},\, T_{\text{clk}})}\right)^{3}.
     \label{eq:crit}
 \end{equation}
-with $\mathrm{crit}_{\max}=0.99$ and $\gamma=3.0$. Following \viv{} convention, worst negative slack (WNS) is the minimum endpoint slack and total negative slack ($\mathrm{TNS} \le 0$) sums all negative endpoint slacks; less negative values indicate better timing. The goal is to satisfy \eqref{eq:legality} with zero conflicts while improving WNS, TNS, and wirelength.
+Following \viv{} convention, worst negative slack, or WNS, is the minimum endpoint slack, while total negative slack $\mathrm{TNS} \le 0$ sums all negative endpoint slacks; less negative values indicate better timing. The goal is to satisfy \eqref{eq:legality} with zero conflicts while improving WNS, TNS, and wirelength.
 
-\subsection{Comparison with Existing FPGA Routers}
-Table~\ref{tab:paradigms} contrasts \tool{} with our commercial-fabric baselines (\viv{}~\cite{amd2023vivado}, \rw{}~\cite{wang2022rwroute}, and \cufr{}~\cite{zang2024cufr}), the non-timing-driven GPU router \textsc{DiffRouter}~\cite{gao2026diffrouter}, and academic routers (VPR/AIR~\cite{murray2020air}, \texttt{nextpnr}~\cite{shah2019nextpnr}). Among timing-driven commercial-fabric routers, \rw{} runs sequentially (adding Versal timing in \texttt{v2026.2}), \cufr{} saturates on cross-partition RPTT nets, and \viv{} is closed-source on CPU. \tool{} uniquely unites lock-free GPU warp parallelism, dynamic path-simplex column generation, and closed-loop STA across three commercial FPGA generations.
+\subsection{Existing FPGA Routers}
+Table~\ref{tab:paradigms} contrasts \tool{} with our commercial-fabric baselines \viv{}~\cite{amd2023vivado}, \rw{}~\cite{wang2022rwroute}, and \cufr{}~\cite{zang2024cufr}, the non-timing-driven GPU router \textsc{DiffRouter}~\cite{gao2026diffrouter}, and academic routers VPR/AIR~\cite{murray2020air} and \texttt{nextpnr}~\cite{shah2019nextpnr}. Among timing-driven commercial-fabric routers, \rw{} runs sequentially and added Versal timing in \ver{v2026.2}, \cufr{} saturates on cross-partition RPTT nets, and \viv{} is closed-source on CPU. \tool{} uniquely unites lock-free GPU warp parallelism, dynamic path-simplex column generation, and closed-loop STA across three FPGA generations.
 
 \begin{table*}[t]
 \centering
@@ -157,7 +159,7 @@ Multi-SLR SLL & Virtual & No & Yes & Yes & Yes & \textbf{Yes (Laguna SLL)} \\
 \section{Methodology}
 \label{sec:method}
 
-Fig.~\ref{fig:arch} overviews \tool{}, comprising (a)~path-simplex mean-field relaxation on the RRG, (b)~the lock-free GPU/CPU engine with Gauss--Seidel sweeps, three-layer legalization, and transactional push-aside polish, and (c)~the unified multi-architecture \texttt{FEM2} bridge into \viv{}. We trace our running two-net example from Fig.~\ref{fig:arch}(a)---critical Net~1 ($s_1 \to \{t_1, t_1'\}$) vs.\ slack-rich Net~2 ($s_2 \to t_2$) contending at wire $v$---throughout this section.
+Fig.~\ref{fig:arch} overviews \tool{}, comprising path-simplex mean-field relaxation on the RRG in Fig.~\ref{fig:arch}(a), the lock-free GPU/CPU engine with Gauss--Seidel sweeps, three-layer legalization, and transactional push-aside polish in Fig.~\ref{fig:arch}(b), and the unified multi-architecture \texttt{FEM2} bridge into \viv{} in Fig.~\ref{fig:arch}(c). We trace our running two-net example from Fig.~\ref{fig:arch}(a)---critical Net~1 ($s_1 \to \{t_1, t_1'\}$) vs.\ slack-rich Net~2 ($s_2 \to t_2$) contending at wire $v$---throughout this section.
 
 \begin{figure*}[t]
     \centering
@@ -166,10 +168,10 @@ Fig.~\ref{fig:arch} overviews \tool{}, comprising (a)~path-simplex mean-field re
     \label{fig:arch}
 \end{figure*}
 
-\subsection{Variational Free-Energy Routing Formulation}
+\subsection{Free-Energy Formulation}
 \label{sec:fem_formulation}
 
-Rather than assigning a decision variable to every wire in the $10^7$-node RRG, each connection $c \in \mathcal{C}$ maintains a small dynamically populated pool $\mathcal{P}_c = \{P_{c,1}, \dots, P_{c,K_c}\}$ ($K_c \le K = 6$) of valid $s_c \to t_c$ paths. A categorical distribution $\mathbf{p}_c = (p_{c,1}, \dots, p_{c,K_c}) \in \Delta^{K_c-1}$ ($\sum_{k=1}^{K_c} p_{c,k} = 1$) weights these candidates. Softmax parameterization enforces the single-path-per-connection constraint identically without auxiliary penalties.
+Rather than assigning a decision variable to every wire in the $10^7$-node RRG, each connection $c \in \mathcal{C}$ maintains a small dynamically populated pool $\mathcal{P}_c$ of at most $K = 6$ valid $s_c \to t_c$ paths, weighted by probabilities $\mathbf{p}_c = (p_{c,1}, \dots, p_{c,|\mathcal{P}_c|})$ with $\sum_k p_{c,k} = 1$. Softmax parameterization enforces the single-path-per-connection constraint identically without auxiliary penalties.
 
 \paragraph{Exact Pairwise-Conflict Mean Field and Sharing-Aware Surrogate}
 Let $x_{c,v} = \sum_{k : v \in P_{c,k}} p_{c,k} \in [0,1]$ be the marginal probability that connection $c$ uses wire $v$. Under independent per-connection choices $\mathbf{p}$, the exact probability $q_{i,v}$ that net $i \in \mathcal{M}$ occupies $v$, total expected distinct nets $S_v$, and intra-net branch sum $S_{i,v}$ are:
@@ -177,47 +179,48 @@ Let $x_{c,v} = \sum_{k : v \in P_{c,k}} p_{c,k} \in [0,1]$ be the marginal proba
     q_{i,v}(\mathbf{p}) = 1{-}\!\prod_{c \in \mathcal{N}_i}\!(1{-}x_{c,v}),\; S_v = \sum_{i \in \mathcal{M}} q_{i,v},\; S_{i,v} = \sum_{c \in \mathcal{N}_i} x_{c,v}.
     \label{eq:meanfield}
 \end{equation}
-In Fig.~\ref{fig:arch}(a), both branches $s_1 \to t_1$ and $s_1 \to t_1'$ of Net~1 share $v$ cleanly: $q_{1,v}$ stays bounded by $1$ while $S_{1,v} > x_{c,v}$ signals intra-net reuse. We evaluate $q_{i,v}$ via log-survival sums ($\epsilon = 10^{-6}$) for numerical stability. Rather than penalizing $(S_v - 1)_+^2$, we define the \emph{exact expected number of conflicting distinct net pairs} at $v$:
+In Fig.~\ref{fig:arch}(a), both branches $s_1 \to t_1$ and $s_1 \to t_1'$ of Net~1 share trunk wire $u$ cleanly: \eqref{eq:meanfield} distinguishes branch marginals $x_{c,u}$ from net occupancy $q_{1,u} \le 1$, while $S_{1,u} > x_{c,u}$ signals intra-net reuse, evaluated via log-survival sums for numerical stability. Rather than penalizing $(S_v - 1)_+^2$, we define the \emph{exact expected number of conflicting distinct net pairs} at $v$:
 \begin{equation}
     \Phi_{\mathrm{pair}}(v) = \sum_{i < j} q_{i,v}q_{j,v} = \tfrac{1}{2}\!\Big(S_v^2 - \sum_{i} q_{i,v}^2\Big),\; \frac{\partial \Phi_{\mathrm{pair}}(v)}{\partial q_{i,v}} = S_v - q_{i,v}.
     \label{eq:pair}
 \end{equation}
-In our two-net example, if Net~1 and Net~2 each occupy $v$ with probability $q_{1,v} = q_{2,v} = 0.5$, then $S_v = 1$ and $(S_v - 1)_+^2 = 0$ gives zero repulsion. In contrast, $\Phi_{\mathrm{pair}}(v) = 0.25$ equals the exact discrete conflict probability, with non-zero partial $o_{i,v} = S_v - q_{i,v} = 0.5$ pushing both nets apart. For $m \ge 3$ nets, $\Phi_{\mathrm{pair}}(v)$ counts expected conflicting pairs $\binom{m}{2}$.
+At contention wire $v$ below Net~1's branch point in Fig.~\ref{fig:arch}(a), only branch $s_1 \to t_1$ meets Net~2, so each net's occupancy equals its single crossing branch's marginal. When $q_{1,v} = q_{2,v} = 0.5$, we have $S_v = 1$ and $(S_v - 1)_+^2 = 0$ gives zero repulsion; if both branches of Net~1 crossed $v$ at $0.5$, \eqref{eq:meanfield} would instead yield $q_{1,v}=0.75$ and $\Phi_{\mathrm{pair}}(v)=0.375$. With $q_{1,v} = q_{2,v} = 0.5$, $\Phi_{\mathrm{pair}}(v) = 0.25$ equals the exact discrete conflict probability, with non-zero partial $S_v - q_{i,v} = 0.5$ pushing both nets apart. For three or more nets, $\Phi_{\mathrm{pair}}(v)$ counts expected conflicting pairs.
 
-The reference free-energy functional combines base path cost $E^{\text{base}}_{c,k} = w_{\text{dly}}D(P_{c,k}) + \sum_{v \in P_{c,k}}[b_v(w_{\text{base}} + w_{\text{wl}}\ell_v) + \mathrm{bias}_{i,v}]$, pairwise overlaps, historical penalties $\mu_v \ge 0$, and negative path-simplex entropy:
-\begin{align}
-    F_{\mathrm{MF}}(\mathbf{p}) &= \sum_{c,k} p_{c,k}\, E^{\text{base}}_{c,k} + \sum_{v \in V}\!\Big(\lambda\,\Phi_{\mathrm{pair}}(v) + \mu_v\, S_v\Big) \nonumber \\
-    &\quad + \sum_{c \in \mathcal{C}} T_c \sum_{k=1}^{K_c} p_{c,k} \ln p_{c,k}.
+The reference free-energy functional combines base path cost $E_{c,k}$---summing delay, wirelength, base wire cost, and bounding-box attraction---with pairwise overlaps, historical penalties $\mu_v \ge 0$, and negative path-simplex entropy:
+\begin{equation}
+\begin{aligned}
+    F_{\mathrm{MF}}(\mathbf{p}) &= \sum_{c,k} p_{c,k}\, E_{c,k} + \sum_{v}\!\big(\lambda\,\Phi_{\mathrm{pair}}(v) + \mu_v\, S_v\big) \\
+    &\quad + \sum_{c,k} T_c\, p_{c,k}\ln p_{c,k}.
+\end{aligned}
     \label{eq:free_energy}
-\end{align}
+\end{equation}
 By the chain rule, the exact partial derivative of the conflict and historical terms with respect to $x_{c,v}$ is $h_{c,v}[\lambda(S_v - q_{i,v}) + \mu_v]$, where $h_{c,v} = \prod_{d \in \mathcal{N}_i \setminus \{c\}}(1 - x_{d,v})$. Although $h_{c,v}$ is $O(1)$-evaluable, it attenuates historical penalties when a sibling branch already covers $v$. For PathFinder-compatible multiplicative history scaling and timing-weighted congestion attenuation, our solver prices wires using a \emph{sharing-aware surrogate} built from $(S_v, q_{i,v}, S_{i,v})$:
-\begin{align}
-    g_{c,v} &= b_v(1+\mu_v)\,s_{\text{base}}\big(w_{\text{base}} + \lambda\,w_{\text{cong}}\,o_{i,v}\big) \nonumber \\
-    &\quad + \mathrm{bias}_{i,v} + w_{\text{wl}}\,\ell_v\,s_{\text{base}},
+\begin{equation}
+    g_{c,v} = \sigma_{c,v}\,b_v(1+\mu_v)\!\Big(w_c + \lambda\,(1-\mathrm{crit}_c)^{1.25}(S_v - q_{i,v})_+\Big) + \beta_{i,v},
     \label{eq:marginal}
-\end{align}
-where $o_{i,v} = \max(0, S_v - q_{i,v})$, $b_v$ is RapidWright's base node cost, $\ell_v$ is wire length, and $\mathrm{bias}_{i,v} \le 0.5\,b_v$ attracts branches toward the net's bounding-box center. The criticality weights are $w_{\text{base}} = \max(0.02, 1-\mathrm{crit}_c)$, $w_{\text{cong}} = (1-\mathrm{crit}_c)^{1.25}$, and $w_{\text{wl}} = 0.2\,w_{\text{base}}$, while $s_{\text{base}} = (1 + (1-\mathrm{crit}_c)^2\max(0, S_{i,v} - x_{c,v}))^{-1}$ smoothly discounts shared intra-net wires. Because \eqref{eq:marginal} replaces $h_{c,v}$ with $s_{\text{base}}$ and applies $(1+\mu_v)$ multiplicatively, \eqref{eq:boltzmann} acts as a damped Boltzmann--PathFinder relaxation rather than exact gradient descent on \eqref{eq:free_energy}. Memory scales linearly with $|V|$, stored path pools ($|P_{c,k}| \le 384$), sparse active $(i,v)$ entries, and a fixed per-warp workspace.
+\end{equation}
+where $b_v$ is RapidWright's base node cost, $w_c = \max(0.02, 1-\mathrm{crit}_c)$ weights base cost alongside an added $0.2\,w_c\,\sigma_{c,v}$ per-unit wirelength term, $\beta_{i,v} \le 0.5\,b_v$ attracts branches toward the net's bounding-box center, and $\sigma_{c,v} = [1 + (1-\mathrm{crit}_c)^2(S_{i,v} - x_{c,v})_+]^{-1}$ smoothly discounts shared intra-net wires. Because \eqref{eq:marginal} replaces $h_{c,v}$ with $\sigma_{c,v}$ and applies $(1+\mu_v)$ multiplicatively, \eqref{eq:boltzmann} acts as a damped Boltzmann--PathFinder relaxation rather than exact gradient descent on \eqref{eq:free_energy}. Memory scales linearly with $|V|$, stored path pools of up to 384 nodes per path, sparse active $(i,v)$ entries, and a fixed per-warp workspace.
 
-\subsection{Criticality-Modulated Annealing, Gauss--Seidel Sweeps, and Column Generation}
+\subsection{Annealing and Column Generation}
 \label{sec:annealing}
 
 \paragraph{Criticality-Modulated Temperature and Damped Sweeps}
-Each connection anneals at an effective temperature scaled by its slack: $T_c = \max(10^{-4},\; T(1 - \mathrm{crit}_c))$, while global $T$ decays geometrically from $T_0 = 0.4$ to $T_{\text{end}} = 0.01$ over $R=24$ rounds ($R_{\max}=32$). Returning to Fig.~\ref{fig:arch}(a), critical Net~1 ($\mathrm{crit} \to 1$) operates near $T_1 \approx 10^{-4}$ and freezes early onto the direct path, while slack-rich Net~2 stays warm ($T_2 \gg T_1$) and smoothly shifts probability mass onto its detour. Given path energy $g_{c,k} = w_{\text{dly}}\,D(P_{c,k}) + \sum_{v \in P_{c,k}} g_{c,v}$ (with $w_{\text{dly}} = \alpha_d\,\mathrm{crit}_c$ and $\alpha_d = 0.00975\,\text{ps}^{-1}$ converting ps to node-cost units), we apply the damped Boltzmann update ($\eta_d = 0.6$):
+Each connection anneals at an effective temperature scaled by its slack, $T_c = \max(10^{-4},\; T(1 - \mathrm{crit}_c))$, while global $T$ decays geometrically from $0.4$ to $0.01$ over 24 rounds, capped at 32. Returning to Fig.~\ref{fig:arch}(a), critical Net~1 with $\mathrm{crit}_c \to 1$ operates near $T_c \approx 10^{-4}$ and freezes early onto the direct path, while slack-rich Net~2 stays warm and smoothly shifts mass onto its detour. Scoring path $P_{c,k}$ by $g_{c,k} = 0.00975\,\mathrm{crit}_c\,D(P_{c,k}) + \sum_{v \in P_{c,k}} g_{c,v}$, which converts ps to node-cost units, we apply a damped Boltzmann update:
 \begin{equation}
-    p_{c,k} \leftarrow (1 - \eta_d)\, p_{c,k} + \eta_d\,\frac{\exp(-g_{c,k} / T_c)}{\sum_{j=1}^{K_c} \exp(-g_{c,j} / T_c)},
+    p_{c,k} \leftarrow 0.4\, p_{c,k} + 0.6\,\frac{\exp(-g_{c,k} / T_c)}{\sum_{j} \exp(-g_{c,j} / T_c)},
     \label{eq:boltzmann}
 \end{equation}
-renormalizing and pruning entries $<10^{-3}$ once $T < 0.15$. To prevent synchronous (Jacobi) ping-pong oscillations, active connections are sorted by descending $\mathrm{crit}_c$ and updated in chunked Gauss--Seidel waves, rebuilding $(S_v, q_{i,v}, S_{i,v})$ on the GPU after each wave (and refining into 4 sub-waves under heavy cross-SLR contention).
+renormalizing and pruning entries $<10^{-3}$ once $T < 0.15$. To prevent synchronous Jacobi ping-pong oscillations, active connections are sorted by descending $\mathrm{crit}_c$ and updated in chunked Gauss--Seidel waves, rebuilding $(S_v, q_{i,v}, S_{i,v})$ on GPU after each wave and splitting into 4 sub-waves under heavy SLR contention.
 
-\paragraph{Column Management and Adaptive Historical Scaling (AHS)}
-Algorithm~\ref{alg:femroute} summarizes the full loop and single frozen default configuration (\texttt{v18e}: $\lambda_0=0.5$, $\gamma_\lambda=1.65$, $\lambda_{\max}=20{,}000$, \texttt{maxPop}=8,000, mini-batches of 2,048--32,768 connections at $1/12$ active granularity, automatically refined to 256--16,384 under $>2{,}000$ cross-SLR crossings). A connection triggers lock-free A* pricing whenever its decoded path touches a congested node, its pool distribution remains diffuse, or its criticality ranks in the top 3\% (while $>50$ nodes remain congested). Candidate paths are deduplicated via 64-bit FNV-1a hashes. When a pool is full ($|\mathcal{P}_c|=K$), the solver protects the dominant path $\hat{k}_c$, evicts $\arg\min_{k\neq \hat{k}_c} p_{c,k}$, inserts the new path with zero initial mass, and renormalizes.
+\paragraph{Column Management and Adaptive Historical Scaling}
+Algorithm~\ref{alg:femroute} summarizes the full loop and frozen default schedule: $\lambda$ starts at $0.5$ and grows by $1.65\times$/round up to $20{,}000$; GPU pricing uses \texttt{maxPop}=8,000; and mini-batches span 2,048--32,768 connections at $1/12$ active granularity, automatically refined to 256--16,384 above 2,000 cross-SLR crossings. A connection triggers lock-free A* pricing whenever its decoded path touches a congested node, its pool remains diffuse, or its criticality ranks in the top 3\% while over 50 nodes remain congested. Candidate paths are deduplicated via 64-bit FNV-1a hashes. When $|\mathcal{P}_c|=K$, the solver protects the dominant path $\hat{k}_c = \arg\max_k p_{c,k}$, evicts the lowest-weight non-dominant path, inserts the new path at zero initial mass, and renormalizes.
 
-After each round, we decode $\hat{k}_c = \arg\max_k p_{c,k}$ and compute integer occupancies $\mathrm{occ}_v$, total overlaps $\mathrm{over} = \sum_v \max(0, \mathrm{occ}_v - 1)$, and congested-node count $\mathrm{overNodes} = |\{v : \mathrm{occ}_v > 1\}|$. Historical penalties then update monotonically:
+After each round, decoding $\hat{k}_c$ yields integer occupancies $\mathrm{occ}_v$, total overlaps $\sum_v (\mathrm{occ}_v - 1)_+$, and congested-node count $|\{v : \mathrm{occ}_v > 1\}|$. Historical penalties update monotonically:
 \begin{equation}
-    \mu_v \leftarrow \min\!\big(\mu_{\max},\; \mu_v + \eta_{\text{eff}}\,\max(0, \mathrm{occ}_v - 1)\big).
+    \mu_v \leftarrow \min\!\big(\mu_{\max},\; \mu_v + \eta\,(\mathrm{occ}_v - 1)_+\big).
     \label{eq:dual}
 \end{equation}
-Early exit triggers when $\mathrm{over}=0$, or when $r \ge 18$, $\mathrm{over} \le \min(60,\max(5,C/5000))$, and two consecutive rounds stall. To prevent late-round congestion cliffs, $\lambda$ is clamped by a 3-tier $\mathrm{overNodes}$-gated cap: default $(35, 250, 20{,}000)$ for $\mathrm{overNodes} > 500$, $(50,500]$, and $\le 50$. When initial STA detects deeply over-constrained chains ($\mathrm{CPD}_0 > 1.5\,T_{\text{clk}}$), \tool{} activates \emph{Adaptive Historical Scaling (AHS)}: lowering the $\lambda$ cap to $(35, 65, 120)$ (thresholds $200, 40$) while raising historical increments ($\eta_{\text{eff}} = 2.0$, $\mu_{\max}=60.0$ vs.\ default $1.0 / 12.0$) so slack-rich nets absorb detours gradually. STA refreshes whenever $\mathrm{over} \ge 200$, every 3rd round, and upon convergence.
+Early exit triggers at zero overlaps, or after round~18 when overlaps fall to $\le \min(60,\max(5,C/5000))$ and stall for two rounds. To prevent late-round congestion cliffs, $\lambda$ follows a 3-tier cap gated by congested-node count: default $35, 250,$ and $20{,}000$ for $>500$, $51$--$500$, and $\le 50$ congested nodes. When initial STA detects deeply over-constrained chains with $\mathrm{CPD}_0 > 1.5\,T_{\text{clk}}$, \tool{} activates \emph{Adaptive Historical Scaling}, or AHS, lowering the $\lambda$ cap to $35, 65,$ and $120$ at thresholds $200$ and $40$ while raising historical increments to $\eta = 2.0$ and $\mu_{\max}=60$ vs.\ default $1.0$ and $12$ so slack-rich nets absorb detours gradually. STA refreshes whenever total overlaps $\ge 200$, every 3rd round, and upon convergence.
 
 \begin{algorithm}[t]
 \caption{\tool{} Routing \& Legalization Loop}
@@ -225,147 +228,138 @@ Early exit triggers when $\mathrm{over}=0$, or when $r \ge 18$, $\mathrm{over} \
 \small
 \begin{algorithmic}[1]
 \REQUIRE Locked RRG $G=(V,E)$, connections $\mathcal{C}$, timing graph $G_T$, pool cap $K=6$
-\STATE Pre-estimate delays; run STA \eqref{eq:crit} $\to \mathrm{CPD}_0, \mathrm{crit}$;\\
-       $\text{deep} \leftarrow (\mathrm{CPD}_0 > 1.5\,T_{\text{clk}})$
-\STATE Round 0: lock-free Tier-1 GPU pricing (1,024 warps) + Tier-2 tail\\
-       $\to$ initial $P_{c,1},\; p_{c,1} \leftarrow 1$; build mean field $(S_v, q_{i,v}, S_{i,v})$
-\FOR{$r = 1$ \TO $R_{\max}$}
-    \STATE $T \leftarrow T_0(T_{\text{end}}/T_0)^{\min(1,(r-1)/(R-1))}$; form active set $\mathcal{A}$
-    \STATE Sort $\mathcal{A}$ by descending $\mathrm{crit}_c$; pre-sweep \eqref{eq:boltzmann} ($r \ge 2$)
-    \FOR{mini-batch $\mathcal{B} \subseteq \mathcal{A}$}
-        \STATE Price due $c \in \mathcal{B}$ via Tier-1 warps (\texttt{maxPop}=8k) using \eqref{eq:marginal}
-        \STATE Offload budget-exceeded tails via pinned-$S_v$ Tier-2 LPT OpenMP
-        \STATE Insert deduplicated paths (if $|\mathcal{P}_c|=K$, protect $\hat{k}_c$ and\\
-               evict $\arg\min_{k \neq \hat{k}_c} p_{c,k}$)
-        \STATE Chunked Gauss--Seidel sweeps \eqref{eq:boltzmann} with\\
-               $T_c = \max(10^{-4}, T(1-\mathrm{crit}_c))$; rebuild mean field
+\STATE Pre-estimate delays; run STA \eqref{eq:crit} $\to \mathrm{CPD}_0, \mathrm{crit}_c$;\\
+       flag AHS if ${\mathrm{CPD}_0 > 1.5\,T_{\text{clk}}}$
+\STATE Round 0: lock-free GPU pricing (1,024 warps) + CPU tail $\to$ initial paths (${p_{c,1}\!\leftarrow\!1}$); build mean field $(S_v, q_{i,v}, S_{i,v})$
+\FOR{round $r = 1$ \TO $32$}
+    \STATE Decay $T$ ($0.4 \to 0.01$); sort active connections by descending $\mathrm{crit}_c$; pre-sweep \eqref{eq:boltzmann} ($r \ge 2$)
+    \FOR{each active mini-batch}
+        \STATE Price due connections via Tier-1 warps (\texttt{maxPop}=8k) using \eqref{eq:marginal}; offload tails to pinned-$S_v$ Tier-2 OpenMP
+        \STATE Insert deduplicated paths (if ${|\mathcal{P}_c|=K}$, protect $\hat{k}_c$ and evict lowest-weight alternative)
+        \STATE Chunked Gauss--Seidel sweeps \eqref{eq:boltzmann} at $T_c$; rebuild mean field
     \ENDFOR
-    \STATE Decode $\hat{k}_c \leftarrow \arg\max_k p_{c,k}$; count $\mathrm{occ}_v$, $\mathrm{over}$;\\
-           update $\mu_v$ via \eqref{eq:dual}; refresh STA \eqref{eq:crit}
-    \STATE \textbf{if} $\mathrm{over} = 0$ \OR early-stall met \textbf{then break}
-    \STATE $\lambda \leftarrow \min(\lambda_{\max}, \lambda\cdot\gamma_\lambda)$ (gently capped via AHS if $\text{deep}$)
+    \STATE Decode ${\hat{k}_c \leftarrow \arg\max_k p_{c,k}}$; count overlaps; update $\mu_v$ via \eqref{eq:dual}; refresh STA \eqref{eq:crit}
+    \STATE \textbf{if} overlaps $= 0$ \OR early-stall met \textbf{then break}
+    \STATE ${\lambda \leftarrow \min(20{,}000,\, 1.65\,\lambda)}$ (capped by congested-node tier / AHS)
 \ENDFOR
-\STATE \textbf{if} $0 < \mathrm{over} \le 2000$ \textbf{then} Layer-2 flat-array discrete A* polish in\\
-       \emph{ascending} $\mathrm{crit}_c$ (live conflict recheck)
-\STATE \textbf{if} $\mathrm{over} \le 16$ \AND $G_T \neq \emptyset$ \textbf{then} transactional push-aside polish\\
-       ($\mathrm{crit}_c \ge 0.78$, rollback on victim failure)
-\STATE Layer-3 RapidWright import: unique-predecessor PIP trees,\\
-       residual repair if needed, export \texttt{.dcp}
+\STATE \textbf{if} ${0 < \text{overlaps} \le 2000}$ \textbf{then} Layer-2 discrete A* polish in \emph{ascending} $\mathrm{crit}_c$
+\STATE \textbf{if} ${\text{overlaps} \le 16}$ \AND ${G_T \neq \emptyset}$ \textbf{then} transactional push-aside polish (${\mathrm{crit}_c \ge 0.78}$, atomic rollback on victim failure)
+\STATE Layer-3 RapidWright import: unique-predecessor PIP trees, residual repair if needed, export \texttt{.dcp}
 \end{algorithmic}
 \end{algorithm}
 
-\subsection{Heterogeneous Engine, Three-Layer Legalization, and Push-Aside Polish}
+\subsection{GPU/CPU Engine and Legalization}
 \label{sec:engine}
 
 \paragraph{Lock-Free Tier-1 GPU Pricing and Zero-Hash-Gather Tier-2 Tail}
-Because pricing reads only the frozen mean field $(S_v, \mu_v, q_{i,v}, S_{i,v})$, every due connection expands concurrently without locks. Tier-1 dispatches 1,024 persistent CUDA warps in Longest-Processing-Time (LPT) bounding-box order. Lane~0 maintains a 16,384-entry binary min-heap (8\,B/entry) and a 32,768-slot epoch-stamped hash table (512\,KB/warp, $\approx 670$\,MB total Tier-1 VRAM), while all 32 lanes cooperatively expand outgoing RRG edges inside the connection bounding box. The A* heuristic combines Manhattan distance and delay guidance, $h(v, t_c) = 0.8\,w_{\text{base}}(\Delta x + \Delta y) + 0.525\,\mathrm{crit}_c(0.32\Delta x + 0.16\Delta y)$, with Laguna column projection for cross-SLR nets. Connections exceeding \texttt{maxPop}=8,000, heap capacity, or 256 probe steps escalate to a coalesced LPT OpenMP Tier-2 pass. Tier-2 transfers only pinned $S_v$ over PCIe and reconstructs exact per-net $(q_{i,v}, S_{i,v} - x_{c,v})$ locally from the host pool via $O(1)$ epoch arrays, eliminating GPU-to-CPU hash-table gathers. Mean-field accumulation uses GPU float \texttt{atomicAdd}.
+Because pricing reads only the frozen mean field $(S_v, \mu_v, q_{i,v}, S_{i,v})$, every due connection expands concurrently without locks. Tier-1 dispatches persistent CUDA warps in Longest-Processing-Time bounding-box order. Lane~0 maintains a 16,384-entry binary min-heap at 8\,B per entry and a 32,768-slot epoch-stamped hash table at 512\,KB per warp, while all 32 lanes cooperatively expand outgoing RRG edges inside the connection bounding box. The A* heuristic combines Manhattan distance and criticality-weighted delay guidance with Laguna column projection for cross-SLR nets. Connections exceeding \texttt{maxPop}=8,000, heap capacity, or 256 probe steps escalate to a coalesced OpenMP Tier-2 pass. Tier-2 transfers only pinned $S_v$ over PCIe and reconstructs per-net $(q_{i,v}, S_{i,v} - x_{c,v})$ locally via cache-resident hash tables, eliminating GPU-to-CPU hash gathers, while mean-field updates use float \texttt{atomicAdd}.
 
 \paragraph{Three-Layer Legalization and Physical Tree Extraction}
-\tool{} removes overlaps progressively while preserving the continuous solution, measured by $\text{FEM retention} = 1 - (|\mathcal{C}_{\text{L2}}| + |\mathcal{C}_{\text{L3}}|)/C$:
+\tool{} removes overlaps progressively while preserving the continuous solution, measured by \emph{FEM retention}---the fraction of connections kept from Layer~1 without Layer-2/3 rerouting:
 \begin{enumerate}
-    \item \emph{Layer 1 (GPU Continuous FEM):} Dynamic column generation, Gauss--Seidel waves, annealing, and AHS collapse global congestion in parallel.
-    \item \emph{Layer 2 (Bounded Discrete Polisher):} When $0 < \mathrm{over} \le 2000$, an exact discrete A* polisher processes conflicting connections in \emph{ascending} criticality order with live conflict rechecks and an $O(1)$ intra-net sharing stamp array.
-    \item \emph{Layer 3 (RapidWright Import \& Cycle-Free PIP Trees):} \tool{} imports GPU paths into RapidWright and resolves any residual out-of-bounding-box overlaps (disabling RapidWright's disruptive clean-net reroute when $\mathrm{over} \le 50$). Before writing \texttt{.dcp}, it visits each net's connections in descending criticality order and assigns each wire a unique driver-side predecessor PIP, guaranteeing loop-free physical trees without trimming critical branches.
+    \item \emph{Layer 1, GPU Continuous FEM:} Dynamic column generation, Gauss--Seidel waves, annealing, and AHS collapse global congestion in parallel.
+    \item \emph{Layer 2, Bounded Discrete Polisher:} When $1$--$2{,}000$ overlaps remain, a cache-resident discrete A* polisher processes conflicting connections in \emph{ascending} criticality order with live conflict rechecks and early-target exit.
+    \item \emph{Layer 3, RapidWright Import and Cycle-Free PIP Trees:} \tool{} imports GPU paths into RapidWright and resolves residual out-of-box overlaps, disabling clean-net rerouting when $\le 50$ overlaps remain. Before writing \texttt{.dcp}, it visits each net's connections by descending criticality and assigns one driver-side predecessor PIP per wire, yielding loop-free trees without trimming critical paths.
 \end{enumerate}
 
 \paragraph{Transactional Push-Aside Polish}
-Global mean-field relaxation yields strong TNS across concurrent paths, yet a few worst-case paths governing WNS can remain deflected by slack-rich nets. When Layer~2 leaves $\mathrm{over} \le 16$, \tool{} refreshes STA and runs bounded push-aside passes ($\le 10$ rounds, $\le 6$\,s cap). For each clean near-critical connection ($\mathrm{crit}_c \ge 0.78$, normalized slack $\le 7.64\%$; relaxed circuits naturally skip with zero candidates), delay-driven A* may step onto wires owned by strictly non-critical, low-fanout nets ($\mathrm{crit}_{\text{owner}} < \min(0.84, \mathrm{crit}_c - 0.05)$, fanout $\le 16$). Displaced victim connections are immediately rerouted conflict-free under a slack-safety ceiling $\Delta d_{\text{vic}} \le \max(250\,\text{ps},\; 0.30\,\mathrm{CPD}_0\,\max(0.05, 1-\mathrm{crit}_{\text{vic}}))$. If every victim succeeds legally, the swap commits atomically; otherwise it rolls back cleanly with strictly zero added overlaps.
+Global mean-field relaxation yields strong TNS across concurrent paths, yet a few worst-case paths governing WNS can remain deflected by slack-rich nets. When Layer~2 leaves $\le 16$ overlaps, \tool{} refreshes STA and runs up to 10 bounded push-aside passes capped at 6\,s. For each clean near-critical connection with $\mathrm{crit}_c \ge 0.78$---relaxed circuits skip with zero overhead---delay-driven A* may step onto wires owned by less critical, low-fanout nets having fanout $\le 16$ and criticality below both $0.84$ and $\mathrm{crit}_c - 0.05$. Displaced victim connections are rerouted conflict-free within a slack ceiling of $\max(250\,\text{ps},\, 30\%$ of the victim's normalized slack margin$)$. If every victim succeeds legally, the swap commits atomically; otherwise it rolls back with zero added overlaps.
 
-\subsection{Unified Multi-Architecture \texttt{FEM2} Bridge and Synthetic Timing Engine}
+\subsection{Multi-Architecture Bridge}
 \label{sec:multiarch}
 
-To support three commercial FPGA generations without solver forks, \tool{} exports a portable binary graph (\texttt{FEM2}) encoding all 16 node accessibility categories, per-node SLR indices, nearest-Laguna lookup tables, directional \emph{Super Long Line} projection, bidirectional SLL U-turn guards, and Versal \emph{CLE bounce-core}, \emph{interface}, and \emph{bounce/common-node} legality rules.
+To support three commercial FPGA generations without solver forks, \tool{} exports a portable \texttt{FEM2} binary graph encoding all 16 node accessibility categories, per-node SLR indices, nearest-Laguna lookup tables, directional \emph{Super Long Line} projection, bidirectional SLL U-turn guards, and Versal \emph{CLE bounce-core}, \emph{interface}, and \emph{bounce/common-node} legality rules.
 
-For architectures lacking bundled timing tables in RapidWright \texttt{v2025.1.3}---and to test timing-driven portability independent of vendor tables---we built an EDIF timing DAG generator (\texttt{--synthTiming}) using a \emph{fixed, pre-frozen analytical delay table} with zero test-circuit fitting and zero \viv{} queries. Logic primitives use constant nominal delays (Versal $1.0\times$, UltraScale $1.35\times$: LUT 115\,ps, FF 90\,ps, carry 55\,ps, MUXF 50\,ps, BRAM/URAM 320\,ps, DSP multiply/ALU 440/340\,ps, fallback 75\,ps), and wires use constant intent-class delays (local/bounce/BNODE/CNODE 26\,ps, single 42\,ps, double 56\,ps, quad/long $44 + 14\ell$\,ps, fallback $34 + 16\ell$\,ps). Section~\ref{sec:multiarch_results} evaluates this timing switch in paired NTD vs.\ TD runs on Versal Alveo V80.
+For architectures lacking bundled timing tables in RapidWright \ver{v2025.1.3}, we built a zero-leakage EDIF timing DAG interface via \texttt{--synthTiming} using a \emph{fixed, pre-frozen analytical delay table} with zero test-circuit fitting and zero \viv{} queries. Logic primitives use constant nominal delays scaled $1.0\times$ for Versal and $1.35\times$ for UltraScale: LUT 115\,ps, FF 90\,ps, carry 55\,ps, MUXF 50\,ps, BRAM/URAM 320\,ps, DSP multiply/ALU 440/340\,ps, and fallback 75\,ps. Wires use constant intent-class delays of 26\,ps for local/bounce/BNODE/CNODE, 42\,ps for single, 56\,ps for double, and linear scaling at 14--16\,ps per tile span for quad, long, and fallback tracks. Section~\ref{sec:multiarch_results} evaluates this portable timing interface in paired NTD vs.\ TD runs on Versal Alveo V80 and compares its accuracy against RapidWright \ver{v2026.2}'s calibrated Versal tables.
 
 % ============================================================================
 \section{Experimental Results}
 \label{sec:experiments}
 
-\subsection{Experimental Setup and Strict Verification Protocol}
+\subsection{Setup and Protocol}
 \label{sec:setup}
 
-\paragraph{Hardware and Software}
-\tool{} is implemented in CUDA 12.8 C++17 / OpenMP (\texttt{nvcc -O3 -arch=sm\_89}, single frozen binary \texttt{v18e} across all 51 runs). GPU solves run on one NVIDIA RTX 4090 D (114 SMs, 48\,GB server variant; process VRAM stays $\le \expval{2.78\,\text{GB}}$, fitting stock 4--8\,GB GPUs) paired with 48 OpenMP threads on a dual-socket Intel Xeon Platinum 8480C host for Tier-2 tails. RapidWright export/import (\texttt{v2025.1.3}), single-threaded \rw{}, and 8-thread \cufr{} (\texttt{--hus}, pinned on an idle host via \texttt{taskset -c 0-7}) run on an Intel Core i7-12700 host (12 cores / 20 threads, 125\,GB RAM, Ubuntu 24.04, 48\,GB JVM heap). On Versal V80, we also benchmark RapidWright \texttt{v2026.2} native Versal TD \rw{}. Commercial baselines and independent signoff execute in \viv{} 2023.2 (\texttt{general.maxThreads=4}, \texttt{route\_design -directive Default}, plus 8-thread verification in Section~\ref{sec:ablation}). Tables~\ref{tab:zcu106}--\ref{tab:multiarch} report \tool{} solver wall-clock time; Section~\ref{sec:ablation} reports full end-to-end time (including RapidWright Java I/O) and stage breakdowns.
+\paragraph{Hardware, Software, and Timing Boundaries}
+\tool{} is implemented in CUDA 12.8 C++17 and OpenMP, compiled with \ver{nvcc -O3 -arch=sm\_89} as a single frozen binary across all \expval{51} runs. GPU solves run on one NVIDIA RTX 4090 D with 114 SMs and process VRAM at most \expval{2.78\,GB}, fitting consumer 4--8\,GB GPUs, paired with a dual-socket Intel Xeon Platinum 8480C host using 48 OpenMP threads for Tier-2 tails; Section~\ref{sec:ablation} evaluates an 8-thread cap. RapidWright \ver{v2025.1.3} export/import, 1-thread \rw{}, and idle 8-thread \cufr{} using \ver{--hus} and \ver{taskset -c 0-7} run on an Intel Core i7-12700 with 12 cores, 20 threads, 125\,GB RAM, and a 48\,GB JVM heap; as Table~\ref{tab:scaling} shows, the higher P-core boost of the i7-12700 makes \rw{} and \cufr{} faster than on Xeon, keeping Tables~\ref{tab:zcu106}--\ref{tab:multiarch} conservative. On Versal V80, we also test RapidWright \ver{v2026.2} native Versal TD \rw{}. Commercial baselines and signoff run in \viv{} 2023.2 with \ver{maxThreads=4}, \ver{route\_design -directive Default}, and 8-thread checks on a dual-socket Intel Xeon E5-2620 v3 with 12 physical cores, 24 threads at 2.40\,GHz, and 64\,GB RAM. For strict apples-to-apples timing in Tables~\ref{tab:zcu106}--\ref{tab:multiarch}, every router reports its core routing phase excluding checkpoint I/O and device loading: \viv{} \ver{route\_design}, \rw{} and \cufr{} \ver{Route design}, and \tool{} GPU+CPU solver time across Layers 1--2 plus push-aside. Section~\ref{sec:ablation} reports full end-to-end wall-clock speedups including Java export and import against all baselines.
 
 \paragraph{Zero-Assist, Zero-Leakage Protocol and Legality Scope}
-Following Table~\ref{tab:paradigms}, we evaluate every router supporting commercial AMD checkpoints: \viv{} 2023.2, \rw{}, and 8-thread \cufr{}. Each benchmark starts from an identical placement- and pin-locked \texttt{start.dcp} (\texttt{lock\_design -level placement}, pre-routed clocks, and static/intra-site nets via RapidWright). No \viv{} routing data is ever exposed to candidate generation or synthetic timing. Every routed \texttt{.dcp} is independently audited by \viv{} 2023.2 with \emph{zero routing assist}: \texttt{report\_route\_status} verifies zero unrouted or conflicting signal nets, and \texttt{report\_timing\_summary -delay\_type min\_max} checks setup and hold timing. Commercial \viv{} also runs post-route hold-delay insertion and signoff DRC, whereas open-source RapidWright routers (\tool{}, \rw{}, \cufr{}) perform setup-driven routing without hold insertion.
+We evaluate all routers supporting commercial AMD checkpoints---\viv{} 2023.2, \rw{}, and idle 8-thread \cufr{}---from identical placement- and pin-locked \ver{start.dcp} checkpoints generated with \ver{lock\_design -level placement} plus pre-routed clocks and static nets. No \viv{} routing data is exposed to candidate generation or synthetic timing. Every routed \texttt{.dcp} is audited by \viv{} 2023.2 with \emph{zero assist}: \texttt{report\_route\_status} verifies zero unrouted or conflicting signal nets, and \texttt{report\_timing\_summary} with \ver{-delay\_type min\_max} checks setup and hold timing. Commercial \viv{} also runs post-route hold-delay insertion and signoff DRC, whereas RapidWright routers---\tool{}, \rw{}, and \cufr{}---perform setup-driven routing without hold insertion.
 
-\paragraph{Benchmark Suite (41 Hardware Designs)}
-Our main suite spans 27 UltraScale+ ZCU106 (\texttt{xczu7ev}, 1-SLR) circuits from Koios~\cite{arora2021koios}, VTR~\cite{murray2020vtr8}, biRISC-V, and 2/4/8-core Rocket RISC-V SoCs~\cite{asanovic2016rocket} (up to 286,787 nets and 1,044,038 connections), plus 14 multi-architecture designs across VCU108 (\texttt{xcvu095}, UltraScale), Alveo U50 (\texttt{xcu50}, 2-SLR HBM UltraScale+, up to 11,346 Laguna SLL crossings), and Alveo V80 (\texttt{xcv80}, Versal HBM ACAP, up to 15.4M routing nodes). We also evaluate 5 tight-clock $F_{\max}$ stress circuits, 1--16-core \cufr{} scaling, \viv{} multi-directive placement robustness, and \textsc{DREAMPlaceFPGA}~\cite{rajarathnam2023dreamplacefpga} ISPD 2016~\cite{yang2016ispd} benchmarks.
+\paragraph{Benchmark Suite}
+Our 41-design main suite spans 27 ZCU106 \texttt{xczu7ev} 1-SLR circuits from Koios~\cite{arora2021koios}, VTR~\cite{murray2020vtr8}, biRISC-V, and 2/4/8-core Rocket RISC-V SoCs~\cite{asanovic2016rocket} up to 286,787 nets and 1,044,038 connections, plus 14 multi-architecture designs on VCU108 \texttt{xcvu095} UltraScale with $n=4$, Alveo U50 \texttt{xcu50} 2-SLR UltraScale+ with $n=5$ and up to 11,346 SLL crossings, and Alveo V80 \texttt{xcv80} Versal ACAP with $n=5$ and up to 15.4M nodes. Adding 5 tight-clock $F_{\max}$ circuits and 5 paired V80 NTD runs yields 51 core runs, supplemented by 1--16-core Xeon scaling, 8-thread Tier-2 checks, \viv{} placement-directive robustness, and \textsc{DREAMPlaceFPGA}~\cite{rajarathnam2023dreamplacefpga} ISPD 2016~\cite{yang2016ispd} checks.
 
-\subsection{Main 4-Router Comparison on UltraScale+ (Up to 1.04M Connections)}
+\subsection{UltraScale+ Results}
 \label{sec:main_results}
 
-Figs.~\ref{fig:per_circuit}--\ref{fig:scaling_summary} and Table~\ref{tab:zcu106} summarize unified \texttt{v18e} results across all \expval{27} non-trivial ($\ge 1$k-net) UltraScale+ ZCU106 benchmarks (including 4-core FPU+L2 \texttt{rocket4\_full}, 833k connections). Metrics are ordered strictly by priority: (1)~signal legality, (2)~\viv{} 2023.2 STA WNS, (3)~runtime and speedup, and (4)~FEM retention.
+Figs.~\ref{fig:per_circuit}--\ref{fig:scaling_summary} and Table~\ref{tab:zcu106} summarize results across all \expval{27} non-trivial UltraScale+ ZCU106 benchmarks of at least 1k nets, including the 4-core FPU+L2 \texttt{rocket4\_full} with 833k connections. Metrics are ordered strictly by priority: signal legality, \viv{} 2023.2 STA WNS, matched solver-only runtime and speedup, and FEM retention.
 
 \begin{figure*}[t]
     \centering
     \includegraphics[width=\textwidth]{../docs/figures/zcu106_per_circuit.pdf}
-    \caption{Per-circuit evaluation across all 27 UltraScale+ (\texttt{xczu7ev}) circuits (0 signal errors, 0 assist; $\dagger$ denotes \rw{}/\cufr{} legality failure or JVM OOM): \textbf{(a)} solver speedup vs.\ baselines and \textbf{(b)} \viv{} 2023.2 STA timing delta $\Delta\mathrm{WNS}$.}
+    \caption{Per-circuit evaluation across all 27 UltraScale+ (\texttt{xczu7ev}) circuits (0 signal errors, 0 assist; $\dagger$ denotes \rw{}/\cufr{} legality failure or JVM OOM/timeout): \textbf{(a)} matched solver-only speedup vs.\ baselines and \textbf{(b)} \viv{} 2023.2 $\Delta\mathrm{WNS}$.}
     \label{fig:per_circuit}
 \end{figure*}
 
 \begin{figure*}[t]
     \centering
     \includegraphics[width=\textwidth]{../docs/figures/zcu106_scaling_summary.pdf}
-    \caption{UltraScale+ scaling and aggregate performance: \textbf{(a)} log--log runtime scaling up to 1.04M connections and \textbf{(b)} geometric-mean speedups across benchmark tiers (including idle 8-thread \cufr{}).}
+    \caption{UltraScale+ scaling and aggregate performance under matched solver-only timing: \textbf{(a)} log--log runtime scaling up to 1.04M connections and \textbf{(b)} geometric-mean speedups across benchmark tiers (including idle 8-thread \cufr{}).}
     \label{fig:scaling_summary}
 \end{figure*}
 
 \begin{table*}[t]
 \centering
-\caption{Main 4-Router Comparison on UltraScale+ (\texttt{xczu7ev}, 100\,MHz, Single Frozen \texttt{v18e} Binary, Vivado 2023.2 Zero-Assist STA).}
+\caption{Main 4-Router Comparison on UltraScale+ (\texttt{xczu7ev}, 100\,MHz, Single Frozen Binary, Matched Solver-Only Runtime, Vivado 2023.2 Zero-Assist STA).}
 \label{tab:zcu106}
 {\color{blue!70!black}\renewcommand{\arraystretch}{0.92}%
 \resizebox{\textwidth}{!}{%
 \begin{tabular}{@{}lrr c rrrr rrrr c r@{}}
 \toprule
-\multirow{2}{*}{\textbf{Circuit}} & \multirow{2}{*}{\textbf{Nets}} & \multirow{2}{*}{\textbf{Conns}} & \textbf{SigErr} & \multicolumn{4}{c}{\textbf{Vivado 2023.2 WNS (ns)}} & \multicolumn{4}{c}{\textbf{Runtime (s)}} & \textbf{Speedup} & \textbf{FEM} \\
+\multirow{2}{*}{\textbf{Circuit}} & \multirow{2}{*}{\textbf{Nets}} & \multirow{2}{*}{\textbf{Conns}} & \textbf{SigErr} & \multicolumn{4}{c}{\textbf{Vivado 2023.2 WNS (ns)}} & \multicolumn{4}{c}{\textbf{Solver Runtime (s)}} & \textbf{Speedup} & \textbf{FEM} \\
 \cmidrule(lr){5-8} \cmidrule(lr){9-12}
  & & & \textbf{(Ours)} & \textbf{Ours} & \textbf{\rw} & \textbf{\cufr} & \textbf{\viv} & \textbf{Ours} & \textbf{\rw} & \textbf{\cufr} & \textbf{\viv} & \textbf{(Viv/RW/CU)} & \textbf{Kept} \\
 \midrule
-\texttt{gemm\_layer}$^\dagger$ & 286,787 & 1,044,038 & 0 & \textbf{+2.676} & +0.540$^\dagger$ & +2.357$^\dagger$ & +1.413 & \textbf{104.2} & 4874.4$^\dagger$ & 1617.5$^\dagger$ & 596.3 & \textbf{5.7$\times$ / --- / ---} & 99.99\% \\
+\texttt{gemm\_layer}$^\dagger$ & 286,787 & 1,044,038 & 0 & \textbf{+2.676} & +0.540$^\dagger$ & +2.357$^\dagger$ & +1.413 & \textbf{104.2} & 4811.0$^\dagger$ & 1567.3$^\dagger$ & 596.3 & \textbf{5.7$\times$ / --- / ---} & 99.99\% \\
 \texttt{rocket4\_full}$^\ddagger$ & 196,773 & 833,241 & 0 & -1.361 & --- & --- & +1.471 & \textbf{113.8} & --- & --- & 741.8 & \textbf{6.5$\times$ / --- / ---} & 99.98\% \\
-\texttt{clstm\_med} & 183,483 & 296,997 & 0 & \textbf{+5.300} & +4.916 & +4.274 & +3.940 & \textbf{19.9} & 190.6 & 170.8 & 369.8 & \textbf{18.6/9.6/8.6$\times$} & 100.0\% \\
-\texttt{tpu\_large\_ws} & 162,409 & 520,898 & 0 & +0.904 & +1.868 & +1.971 & +2.053 & \textbf{39.8} & 482.7 & 130.7 & 280.9 & \textbf{7.1/12.1/3.3$\times$} & 99.99\% \\
-\texttt{lu64pe} & 134,899 & 532,439 & 0 & -21.796 & -36.844 & -17.135 & -16.285 & \textbf{72.8} & 869.6 & 331.6 & 1144.0 & \textbf{15.7/11.9/4.6$\times$} & 99.98\% \\
-\texttt{rocket2} & 106,248 & 443,159 & 0 & -0.055 & -0.311 & +0.185 & +0.748 & \textbf{65.5} & 416.9 & 206.9 & 637.5 & \textbf{9.7/6.4/3.2$\times$} & 99.99\% \\
-\texttt{clstm\_small} & 96,549 & 155,891 & 0 & \textbf{+5.381} & +4.441 & +5.200 & +4.793 & \textbf{13.9} & 178.9 & 99.5 & 191.0 & \textbf{13.7/12.8/7.1$\times$} & 100.0\% \\
-\texttt{rocket8\_small}$^\dagger$ & 88,788 & 344,357 & 0 & -3.877 & -2.647$^\dagger$ & -0.756$^\dagger$ & +1.344 & \textbf{73.6} & 2710.6$^\dagger$ & 1046.0$^\dagger$ & 290.7 & \textbf{3.9$\times$ / --- / ---} & 99.87\% \\
-\texttt{dla\_small} & 82,180 & 172,728 & 0 & +6.596 & +6.747 & +6.391 & +6.065 & \textbf{16.7} & 88.8 & 59.9 & 178.4 & \textbf{10.7/5.3/3.6$\times$} & 100.0\% \\
-\texttt{mcml} & 68,283 & 221,218 & 0 & -9.862 & -9.198 & -6.287 & -4.927 & \textbf{68.7} & 1177.0 & 222.3 & 799.9 & \textbf{11.7/17.1/3.2$\times$} & 99.94\% \\
-\texttt{lstm} & 66,845 & 162,780 & 0 & \textbf{+5.517} & +5.114 & +4.506 & +5.246 & \textbf{12.5} & 88.2 & 77.9 & 161.2 & \textbf{12.9/7.1/6.3$\times$} & 100.0\% \\
-\texttt{lu32pe} & 66,106 & 271,042 & 0 & -18.123 & -21.255 & -14.632 & -16.404 & \textbf{58.6} & 198.4 & 176.5 & 364.3 & \textbf{6.2/3.4/3.0$\times$} & 99.96\% \\
-\texttt{rocket4\_med} & 63,077 & 241,983 & 0 & \textbf{+1.356} & +0.584 & +0.533 & +2.792 & \textbf{33.4} & 144.9 & 80.4 & 205.4 & \textbf{6.2/4.3/2.4$\times$} & 99.99\% \\
+\texttt{clstm\_med} & 183,483 & 296,997 & 0 & \textbf{+5.300} & +4.916 & +4.274 & +3.940 & \textbf{19.9} & 150.4 & 131.7 & 369.8 & \textbf{18.6/7.5/6.6$\times$} & 100.0\% \\
+\texttt{tpu\_large\_ws} & 162,409 & 520,898 & 0 & +0.904 & +1.868 & +1.971 & +2.053 & \textbf{39.8} & 462.0 & 116.0 & 280.9 & \textbf{7.1/11.6/2.9$\times$} & 99.99\% \\
+\texttt{lu64pe} & 134,899 & 532,439 & 0 & -21.796 & -36.844 & -17.135 & -16.285 & \textbf{72.8} & 821.9 & 311.4 & 1144.0 & \textbf{15.7/11.3/4.3$\times$} & 99.98\% \\
+\texttt{rocket2} & 106,248 & 443,159 & 0 & -0.055 & -0.311 & +0.185 & +0.748 & \textbf{65.5} & 416.9 & 194.2 & 637.5 & \textbf{9.7/6.4/3.0$\times$} & 99.99\% \\
+\texttt{clstm\_small} & 96,549 & 155,891 & 0 & \textbf{+5.381} & +4.441 & +5.200 & +4.793 & \textbf{13.9} & 146.6 & 75.2 & 191.0 & \textbf{13.7/10.5/5.4$\times$} & 100.0\% \\
+\texttt{rocket8\_small}$^\dagger$ & 88,788 & 344,357 & 0 & -3.877 & -2.647$^\dagger$ & -0.756$^\dagger$ & +1.344 & \textbf{73.6} & 2691.2$^\dagger$ & 1030.3$^\dagger$ & 290.7 & \textbf{3.9$\times$ / --- / ---} & 99.87\% \\
+\texttt{dla\_small} & 82,180 & 172,728 & 0 & +6.596 & +6.747 & +6.391 & +6.065 & \textbf{16.7} & 74.8 & 47.0 & 178.4 & \textbf{10.7/4.5/2.8$\times$} & 100.0\% \\
+\texttt{mcml} & 68,283 & 221,218 & 0 & -9.862 & -9.198 & -6.287 & -4.927 & \textbf{68.7} & 1145.2 & 211.8 & 799.9 & \textbf{11.7/16.7/3.1$\times$} & 99.94\% \\
+\texttt{lstm} & 66,845 & 162,780 & 0 & \textbf{+5.517} & +5.114 & +4.506 & +5.246 & \textbf{12.4} & 68.4 & 58.9 & 161.2 & \textbf{12.9/5.5/4.7$\times$} & 100.0\% \\
+\texttt{lu32pe} & 66,106 & 271,042 & 0 & -18.123 & -21.255 & -14.632 & -16.404 & \textbf{58.6} & 190.5 & 167.7 & 364.3 & \textbf{6.2/3.3/2.9$\times$} & 99.96\% \\
+\texttt{rocket4\_med} & 63,077 & 241,983 & 0 & \textbf{+1.356} & +0.584 & +0.533 & +2.792 & \textbf{33.4} & 137.9 & 72.9 & 205.4 & \textbf{6.2/4.1/2.2$\times$} & 99.99\% \\
 \midrule
-\texttt{lu8pe} & 21,687 & 84,832 & 0 & -18.442 & -19.167 & -14.814 & -15.118 & \textbf{25.9} & 195.4 & 81.4 & 362.0 & \textbf{14.0/7.6/3.1$\times$} & 99.97\% \\
-\texttt{biriscv} & 16,560 & 74,701 & 0 & \textbf{-0.228} & -0.613 & -0.681 & +0.569 & \textbf{20.1} & 144.2 & 56.8 & 236.0 & \textbf{11.7/7.2/2.8$\times$} & 99.98\% \\
+\texttt{lu8pe} & 21,687 & 84,832 & 0 & -18.442 & -19.167 & -14.814 & -15.118 & \textbf{25.9} & 188.2 & 77.3 & 362.0 & \textbf{14.0/7.3/3.0$\times$} & 99.97\% \\
+\texttt{biriscv} & 16,560 & 74,701 & 0 & \textbf{-0.228} & -0.613 & -0.681 & +0.569 & \textbf{20.1} & 144.2 & 52.6 & 236.0 & \textbf{11.7/7.2/2.6$\times$} & 99.98\% \\
 \midrule
-\multicolumn{3}{@{}l}{\textbf{Massive ($n=13$ Viv / $10$ Open)}} & \textbf{0/13} & \multicolumn{4}{c}{\textbf{7W/0T/3L vs.\ \rw{}}} & \multicolumn{4}{c}{\textbf{5W/0T/5L vs.\ \cufr{}}} & \textbf{8.99/8.00/4.15$\times$} & 99.87--100\% \\
-\multicolumn{3}{@{}l}{\textbf{All ($n=27$ Viv / $24$ Open)}} & \textbf{0/27} & \multicolumn{4}{c}{\textbf{15W/1T/8L vs.\ \rw{} (+0.99\,ns)}} & \multicolumn{4}{c}{\textbf{13W/1T/10L vs.\ \cufr{}}} & \textbf{8.81 / 7.83 / 3.36$\times$} & 99.87--100\% \\
+\multicolumn{3}{@{}l}{\textbf{Massive ($n=13$ Viv / $10$ Open)}} & \textbf{0/13} & \multicolumn{4}{c}{\textbf{7W/0T/3L vs.\ \rw{}}} & \multicolumn{4}{c}{\textbf{5W/0T/5L vs.\ \cufr{}}} & \textbf{8.99/7.18/3.57$\times$} & 99.87--100\% \\
+\multicolumn{3}{@{}l}{\textbf{All ($n=27$ Viv / $24$ Open)}} & \textbf{0/27} & \multicolumn{4}{c}{\textbf{15W/1T/8L vs.\ \rw{} (+0.99\,ns)}} & \multicolumn{4}{c}{\textbf{13W/1T/10L vs.\ \cufr{}}} & \textbf{8.81 / 6.50 / 2.64$\times$} & 99.87--100\% \\
 \bottomrule
 \end{tabular}%
 }%
 }
 \\[2pt]
-\raggedright\scriptsize $^\dagger$\rw{} (1,198 and 555 failed signal nets) and \cufr{} (10 and 159 failed signal nets) fail legality on \texttt{gemm\_layer} and \texttt{rocket8\_small}; excluded from open-source WNS wins and speedup GeoMeans (legality: \tool{} 27/27 vs.\ \rw{}/\cufr{} 24/26). $^\ddagger$\texttt{rocket4\_full} omitted from \rw{}/\cufr{} due to multi-hour JVM runtime. Top 13 rows above midrule are Massive ($\ge 60$k nets); 12 smaller circuits (1k--30k nets) appear in Fig.~\ref{fig:per_circuit}. All \cufr{} 8t times measured on an idle host (\texttt{taskset -c 0-7}).
+\raggedright\scriptsize $^\dagger$\rw{} (1,198 and 555 failed signal nets) and \cufr{} (10 and 159 failed signal nets) fail legality on \texttt{gemm\_layer} and \texttt{rocket8\_small}; excluded from open-source WNS wins and speedup GeoMeans (legality: \tool{} 27/27 vs.\ \rw{}/\cufr{} 24/26). $^\ddagger$\texttt{rocket4\_full} omitted from \rw{}/\cufr{} due to JVM OOM / multi-hour timeout. Top 13 rows above midrule are Massive ($\ge 60$k nets); 12 smaller circuits (1k--30k nets) appear in Fig.~\ref{fig:per_circuit}. All \rw{} and \cufr{} 8t (idle \texttt{taskset -c 0-7}) runtimes report pure \texttt{Route design} solver time excluding checkpoint I/O.
 \end{table*}
 
 \paragraph{Legality and Scale Advantage}
-Across all \expval{27} ZCU106 benchmarks, our single frozen \texttt{v18e} binary achieves \expval{100\%} signal legality (\expval{0} signal routing errors, \expval{0} \viv{} assist) with \expval{99.87\%--100\%} FEM retention (mean \expval{99.98\%}). On \texttt{gemm\_layer} (\expval{1.04M} connections) and 8-core \texttt{rocket8\_small} (\expval{344k} connections), both \rw{} (\expval{1,198} and \expval{555} failed nets) and 8-thread \cufr{} (\expval{10} and \expval{159} failed nets) fail legality, whereas \tool{} routes both legally in \expval{104.2\,s} and \expval{73.6\,s} (plus \expval{113.8\,s} on 833k-connection \texttt{rocket4\_full}). Across all 27 designs, \tool{} delivers \expval{$8.81\times$} solver speedup (\expval{$3.47\times$} full end-to-end) over 4-thread \viv{}, \expval{$7.83\times$} over \rw{}, and \expval{$3.36\times$} over idle 8-thread \cufr{} on the 24 mutually legal circuits (scaling as \expval{$\propto C^{0.86}$} vs.\ \cufr{} \expval{$\propto C^{0.91}$}, Fig.~\ref{fig:scaling_summary}(a)).
+Across all \expval{27} ZCU106 benchmarks, our single frozen binary achieves \expval{100\%} signal legality with \expval{0} routing errors and \expval{0} \viv{} assist, maintaining \expval{99.87\%--100\%} FEM retention and a \expval{99.98\%} mean. On \texttt{gemm\_layer} at \expval{1.04M} connections and 8-core \texttt{rocket8\_small} at \expval{344k} connections, both \rw{} with \expval{1,198} and \expval{555} failed nets and 8-thread \cufr{} with \expval{10} and \expval{159} failed nets fail legality, whereas \tool{} routes both legally in \expval{104.2\,s} and \expval{73.6\,s}, alongside \expval{113.8\,s} on 833k-connection \texttt{rocket4\_full}. Under matched solver-only timing across all 27 designs, \tool{} delivers \expval{$8.81\times$} speedup over 4-thread \viv{}, or \expval{$3.47\times$} full end-to-end, plus \expval{$6.50\times$} over \rw{} and \expval{$2.64\times$} over idle 8-thread \cufr{} on the 24 mutually legal circuits, corresponding to \expval{$3.12\times$} and \expval{$1.34\times$} end-to-end; runtime scales as \expval{$\propto C^{0.86}$} vs.\ \rw{} \expval{$\propto C^{0.94}$} and \cufr{} \expval{$\propto C^{1.00}$} (Fig.~\ref{fig:scaling_summary}(a)).
 
 \paragraph{Setup and Hold Timing Quality}
-Restricting strictly to the \expval{24} mutually legal open-source circuits, \tool{} beats \rw{} on \expval{15/24} (\expval{1} tie, \expval{8} losses; mean \expval{$+0.986$\,ns} WNS gain, including \expval{$+15.05$\,ns} on \texttt{lu64pe}, \expval{$+3.13$\,ns} on \texttt{lu32pe}, \expval{$+0.39$\,ns} on \texttt{biriscv}, and \expval{$+0.26$\,ns} on \texttt{rocket2}) and beats or ties idle 8-thread \cufr{} on \expval{14/24} (\expval{13} wins, \expval{1} tie; e.g., \expval{$+0.45$\,ns} on \texttt{biriscv} and \expval{$+0.82$\,ns} on \texttt{rocket4\_med}, while \cufr{}'s sequential HUS holds an advantage on deep carry-chain \texttt{lu32pe}/\texttt{lu64pe}). Because commercial \viv{} terminates timing compression once $\mathrm{WNS} \ge 0$, we do not claim positive-slack margins at 100\,MHz as wins over \viv{}; on negative-slack circuits, \tool{} approaches \viv{} on \texttt{rocket2} (\expval{$-0.055$\,ns}, \expval{$-0.11$\,ns} TNS) and \texttt{biriscv} (\expval{$-0.228$\,ns}) while trailing on deeply over-constrained \texttt{lu32pe}/\texttt{mcml}. Under \viv{} \texttt{min\_max} hold analysis, \tool{} achieves \expval{0} hold failures on \expval{23/27} ZCU106 circuits (tiny \expval{$-0.001$ to $-0.013$\,ns} WHS on 4), \expval{5/5} on Alveo U50, and \expval{3/4} on VCU108.
+Restricting strictly to the \expval{24} mutually legal open-source circuits, \tool{} beats \rw{} on \expval{15/24} with \expval{1} tie and \expval{8} losses, averaging \expval{$+0.986$\,ns} WNS gain---including \expval{$+15.05$\,ns} on \texttt{lu64pe}, \expval{$+3.13$\,ns} on \texttt{lu32pe}, \expval{$+0.39$\,ns} on \texttt{biriscv}, and \expval{$+0.26$\,ns} on \texttt{rocket2}---and beats or ties idle 8-thread \cufr{} on \expval{14/24} with \expval{13} wins and \expval{1} tie, gaining \expval{$+0.45$\,ns} on \texttt{biriscv} and \expval{$+0.82$\,ns} on \texttt{rocket4\_med} while \cufr{}'s sequential HUS holds an advantage on deep carry-chain \texttt{lu32pe} and \texttt{lu64pe}. Because commercial \viv{} terminates timing compression once $\mathrm{WNS} \ge 0$, we do not claim positive-slack margins at 100\,MHz as wins over \viv{}; on negative-slack circuits, \tool{} approaches \viv{} on \texttt{rocket2} at \expval{$-0.055$\,ns} WNS and \expval{$-0.11$\,ns} TNS and on \texttt{biriscv} at \expval{$-0.228$\,ns}, while trailing on deeply over-constrained \texttt{lu32pe} and \texttt{mcml}. Under \viv{} \texttt{min\_max} hold analysis, \tool{} achieves \expval{0} hold failures on \expval{23/27} ZCU106 circuits---with tiny \expval{$-0.001$ to $-0.013$\,ns} WHS on 4---\expval{5/5} on Alveo U50, and \expval{3/4} on VCU108.
 
-\subsection{Paired Relaxed vs.\ Tight-Clock $F_{\max}$ Stress Evaluation}
+\subsection{Tight-Clock Evaluation}
 \label{sec:tight_clock}
 
-To evaluate single-pass routing speed alongside setup timing closure under tight clock constraints, we compare the same five benchmarks under both relaxed (100\,MHz) and tight ($F_{\max}$-stress, \expval{147--400\,MHz}) constraints from identical locked placements (Table~\ref{tab:tight}).
+To evaluate single-pass speed and setup closure under tight clocks, we compare five benchmarks at 100\,MHz and tight \expval{147--400\,MHz} $F_{\max}$ targets from locked placements (Table~\ref{tab:tight}).
 
 \begin{table*}[t]
 \centering
-\caption{Tight-Clock $F_{\max}$ Stress Comparison Across All 4 Routers (Vivado 2023.2 Zero-Assist STA; WNS/TNS in ns, Fail = Failing Setup Endpoints).}
+\caption{Tight-Clock $F_{\max}$ Stress Comparison Across All 4 Routers (Matched Solver-Only Runtime, Vivado 2023.2 Zero-Assist STA; WNS/TNS in ns, Fail = Failing Setup Endpoints).}
 \label{tab:tight}
 {\color{blue!70!black}%
 \resizebox{\textwidth}{!}{%
@@ -373,25 +367,27 @@ To evaluate single-pass routing speed alongside setup timing closure under tight
 \toprule
 \textbf{Circuit} & \textbf{$T_{\text{clk}}$ / $F_{\text{req}}$} & \textbf{SigErr (Ours)} & \textbf{\tool{} WNS / TNS (Fail)} & \textbf{\rw{} WNS / TNS (Fail)} & \textbf{\cufr{} 8t WNS / TNS (Fail)} & \textbf{\viv{} WNS} & \textbf{GPU (s)} & \textbf{Speedup (Viv/RW/CU)} \\
 \midrule
-\texttt{conv\_layer} & 2.5\,ns / 400\,MHz & 0 & \textbf{$-0.036$ / $-3.5$ (192)} & $-0.968$ / $-516.0$ (1815) & $-0.921$ / $-461.3$ (1586) & +0.067 & \textbf{5.72} & \textbf{11.1 / 6.6 / 4.5$\times$} \\
-\texttt{dla\_small} & 3.0\,ns / 333\,MHz & 0 & \textbf{$-0.317$ / $-3.3$ (21)} & $-0.253$ / $-5.5$ (50) & $-0.609$ / $-8.3$ (73) & +0.264 & \textbf{16.30} & \textbf{9.1 / 8.7 / 6.8$\times$} \\
-\texttt{lstm} & 4.0\,ns / 250\,MHz & 0 & \textbf{$-0.483$ / $-7.0$ (31)} & $-0.886$ / $-110.9$ (531) & $-1.494$ / $-179.7$ (588) & +0.414 & \textbf{13.54} & \textbf{13.8 / 7.8 / 7.3$\times$} \\
-\texttt{clstm\_med} & 4.5\,ns / 222\,MHz & 0 & \textbf{$-0.200$ / $-0.9$ (9)} & $-0.584$ / $-6.4$ (19) & $-1.226$ / $-48.4$ (98) & +0.342 & \textbf{19.99} & \textbf{18.2 / 13.0 / 11.0$\times$} \\
-\texttt{rocket4\_med} & 6.8\,ns / 147\,MHz & 0 & \textbf{$-2.204$ / $-1908$ (3997)} & $-2.616$ / $-3279$ (4864) & $-2.667$ / $-3065$ (4534) & +0.088 & \textbf{29.94} & \textbf{8.2 / 6.3 / 3.8$\times$} \\
+\texttt{conv\_layer} & 2.5\,ns / 400\,MHz & 0 & \textbf{$-0.036$ / $-3.5$ (192)} & $-0.968$ / $-516.0$ (1815) & $-0.921$ / $-461.3$ (1586) & +0.067 & \textbf{5.72} & \textbf{11.1 / 3.2 / 2.7$\times$} \\
+\texttt{dla\_small} & 3.0\,ns / 333\,MHz & 0 & \textbf{$-0.317$ / $-3.3$ (21)} & $-0.253$ / $-5.5$ (50) & $-0.609$ / $-8.3$ (73) & +0.264 & \textbf{16.30} & \textbf{9.1 / 5.7 / 4.2$\times$} \\
+\texttt{lstm} & 4.0\,ns / 250\,MHz & 0 & \textbf{$-0.483$ / $-7.0$ (31)} & $-0.886$ / $-110.9$ (531) & $-1.494$ / $-179.7$ (588) & +0.414 & \textbf{13.54} & \textbf{13.8 / 6.3 / 5.8$\times$} \\
+\texttt{clstm\_med} & 4.5\,ns / 222\,MHz & 0 & \textbf{$-0.200$ / $-0.9$ (9)} & $-0.584$ / $-6.4$ (19) & $-1.226$ / $-48.4$ (98) & +0.342 & \textbf{19.99} & \textbf{18.2 / 9.3 / 8.6$\times$} \\
+\texttt{rocket4\_med} & 6.8\,ns / 147\,MHz & 0 & \textbf{$-2.204$ / $-1908$ (3997)} & $-2.616$ / $-3279$ (4864) & $-2.667$ / $-3065$ (4534) & +0.088 & \textbf{29.94} & \textbf{8.2 / 5.4 / 3.1$\times$} \\
 \midrule
-\textbf{Summary ($n=5$)} & \textbf{147--400\,MHz} & \textbf{0/5} & \multicolumn{3}{c}{\textbf{5/5 TNS \& 4/5 WNS vs.\ \rw{}; 5/5 TNS \& 5/5 WNS vs.\ \cufr{}}} & \textbf{5/5 Met} & --- & \textbf{GM: 11.57 / 8.16 / 6.23$\times$} \\
+\textbf{Summary ($n=5$)} & \textbf{147--400\,MHz} & \textbf{0/5} & \multicolumn{3}{c}{\textbf{5/5 TNS \& 4/5 WNS vs.\ \rw{}; 5/5 TNS \& 5/5 WNS vs.\ \cufr{}}} & \textbf{5/5 Met} & --- & \textbf{GM: 11.57 / 5.64 / 4.46$\times$} \\
 \bottomrule
 \end{tabular}%
 }%
 }
+\\[2pt]
+\raggedright\scriptsize Fresh idle baseline solver runtimes (\viv{} / \rw{} / \cufr{} 8t \texttt{Route design}, s): \texttt{conv\_layer} 63.4/18.3/15.4, \texttt{dla\_small} 148.2/92.6/68.1, \texttt{lstm} 186.6/84.8/78.9, \texttt{clstm\_med} 363.0/186.9/172.1, \texttt{rocket4\_med} 245.8/161.2/93.2.
 \end{table*}
 
-On this five-circuit tight-clock suite using the identical frozen \texttt{v18e} binary, \tool{} achieves single-pass legal routing geometric-mean speedups of \expval{$11.57\times$} vs.\ \viv{}, \expval{$8.16\times$} vs.\ \rw{}, and \expval{$6.23\times$} vs.\ \cufr{}. Importantly, we separate single-pass routing runtime from setup-timing closure rate: under each router's default flow from the same placement-locked checkpoint, commercial \viv{} closes setup timing on \expval{5/5} tight-clock circuits using its proprietary physical-RC timing model, whereas open-source routers using RapidWright's static delay model close \expval{0/5} (with \tool{} missing 400\,MHz \texttt{conv\_layer} by only \expval{36\,ps}). Against both open-source baselines, \tool{} sweeps \expval{5/5} benchmarks in TNS and failing setup endpoints (cutting \texttt{conv\_layer} TNS by \expval{$148\times$} and \texttt{lstm} TNS by \expval{$15.8\times$} vs.\ \rw{}, and \expval{$25.6\times$} vs.\ \cufr{}) and wins \expval{5/5} in WNS vs.\ \cufr{} (\expval{4/5} vs.\ \rw{}), with zero tight-clock CPD regression relative to 100\,MHz runs.
+On this five-circuit tight-clock suite (Table~\ref{tab:tight}), \tool{} achieves matched solver-only GeoMean speedups of \expval{$11.57\times$} vs.\ \viv{}, \expval{$5.64\times$} vs.\ \rw{}, and \expval{$4.46\times$} vs.\ idle 8t \cufr{}. Under each router's default flow, commercial \viv{} closes setup timing on \expval{5/5} circuits using physical-RC timing, whereas open-source routers using RapidWright's default clock parser close \expval{0/5}. Against both open-source baselines, \tool{} sweeps \expval{5/5} in TNS and failing endpoints---cutting \texttt{conv\_layer} TNS \expval{$148\times$} and \texttt{lstm} TNS \expval{$15.8\times$} vs.\ \rw{} or \expval{$25.6\times$} vs.\ \cufr{}---and wins \expval{5/5} WNS vs.\ \cufr{} and \expval{4/5} vs.\ \rw{}. Relative to 100\,MHz, \expval{4/5} circuits show zero or negative CPD drift, while \texttt{rocket4\_med} fluctuates by \expval{$+360$\,ps} because RapidWright's \texttt{TimingManager} reads only the first 10\,ns \texttt{create\_clock} in dual-clock checkpoints for all three open-source routers. Passing the explicit tight target via \texttt{--reqPs} to the same frozen binary closes 333\,MHz timing on \texttt{dla\_small} at \expval{$+0.024$\,ns} WNS with \expval{0} failures---the only open-source closure---and compresses \texttt{rocket4\_med} to \expval{$-0.514$\,ns} WNS, \expval{$-11.1$\,ns} TNS, and \expval{84} failures, achieving \expval{$-1.33$\,ns} CPD compression vs.\ 100\,MHz and a \expval{$295\times$} TNS cut vs.\ \rw{}, while exposing a threshold edge case on \texttt{clstm\_med} where $\mathrm{CPD}_0 > 1.5\,T_{\text{clk}}$ prematurely triggers AHS to \expval{$-1.859$\,ns} WNS.
 
-\subsection{Multi-Architecture Verification and Versal Timing-Driven Routing}
+\subsection{Multi-Architecture Results}
 \label{sec:multiarch_results}
 
-Fig.~\ref{fig:multiarch} and Table~\ref{tab:multiarch} report \expval{14} additional benchmarks across UltraScale (VCU108, $n=4$), 2-SLR HBM UltraScale+ (Alveo U50, $n=5$, up to \expval{11,346} cross-SLR Laguna SLL crossings), and Versal HBM ACAP (Alveo V80, $n=5$, evaluated in both NTD and TD modes). Note that VCU108 \texttt{lstm} hits an upstream RapidWright UltraScale bug (\texttt{n/a$^*$}).
+Fig.~\ref{fig:multiarch} and Table~\ref{tab:multiarch} report \expval{14} additional benchmarks across UltraScale VCU108 with $n=4$, 2-SLR HBM UltraScale+ Alveo U50 with $n=5$ and up to \expval{11,346} cross-SLR Laguna SLL crossings, and Versal HBM ACAP Alveo V80 with $n=5$ evaluated in both NTD and TD modes. VCU108 \texttt{lstm} hits an upstream RapidWright UltraScale bug and is marked \texttt{n/a$^*$}.
 
 \begin{figure*}[t]
     \centering
@@ -402,7 +398,7 @@ Fig.~\ref{fig:multiarch} and Table~\ref{tab:multiarch} report \expval{14} additi
 
 \begin{table*}[t]
 \centering
-\caption{Multi-Architecture Verification Across Versal V80 (NTD, \texttt{--synthTiming} TD, and \rw{} \texttt{v2026.2} TD), 2-SLR Alveo U50, and UltraScale VCU108.}
+\caption{Multi-Architecture Verification Across Versal V80 (NTD, \texttt{--synthTiming} TD, and \rw{} \ver{v2026.2} TD), 2-SLR Alveo U50, and UltraScale VCU108 (Matched Solver-Only Runtime).}
 \label{tab:multiarch}
 {\color{blue!70!black}\renewcommand{\arraystretch}{0.92}%
 \resizebox{\textwidth}{!}{%
@@ -411,100 +407,98 @@ Fig.~\ref{fig:multiarch} and Table~\ref{tab:multiarch} report \expval{14} additi
 \textbf{Platform} & \textbf{Benchmark} & \textbf{SigErr} & \textbf{GPU NTD / TD$^*$ WNS} & \textbf{\rw{} v26.2 TD WNS (s)} & \textbf{\rw/\cufr{} NTD WNS} & \textbf{\viv{} WNS} & \textbf{GPU NTD/TD (s)} & \textbf{\viv{} (s)} & \textbf{Speedup vs.\ \viv{} (NTD / TD)} & \textbf{Scope} \\
 \midrule
 \multirow{6}{*}{\shortstack[l]{\textbf{Alveo V80}\\(Versal)}}
- & \texttt{v80\_or1200} & 0 & +1.993 / +1.836 & +2.495 (9.1\,s) & +1.716 / +2.050 & +3.326 & 1.56 / 1.23 & 66.28 & 42.5$\times$ / 53.9$\times$ & \texttt{pop=0} \\
- & \texttt{v80\_bgm} & 0 & $-0.749$ / \textbf{$-0.696$} & +0.355 (20.5\,s) & $-1.252$ / $-0.653$ & +1.375 & 7.33 / 7.10 & 181.47 & 24.8$\times$ / 25.6$\times$ & \texttt{pop=0} \\
- & \texttt{v80\_rocket4\_med} & 0 & $-1.930$ / \textbf{$-1.832$} & +0.221 (84.8\,s) & $-2.472$ / $-1.787$ & +1.481 & 27.84 / 26.22 & 350.10 & 12.6$\times$ / 13.4$\times$ & \texttt{pop=0} \\
- & \texttt{v80\_lstm} & 0 & +5.196 / +5.113 & +5.307 (36.3\,s) & +5.055 / +5.345 & +3.832 & 9.81 / 12.26 & 397.12 & 40.5$\times$ / 32.4$\times$ & \texttt{pop=0} \\
- & \texttt{v80\_lu32pe} & 0 & $-26.203$ / \textbf{$-25.576$} & $-20.332$ (53.4\,s) & $-25.276$ / $-25.830$ & $-17.470$ & 20.05 / 38.10 & 1009.77 & 50.4$\times$ / 26.5$\times$ & 8.4M nodes \\
- & \textbf{V80 GeoMean ($n=5$)} & \textbf{0/5} & \multicolumn{4}{c}{\textbf{3.10$\times$ vs.\ \rw{} v26.2 TD (better TNS on \texttt{lu32pe}); 6.92/4.30$\times$ vs.\ NTD}} & \multicolumn{2}{c}{\textbf{5/5 NTD \texttt{pop=0}}} & \textbf{30.63$\times$ NTD / 27.52$\times$ TD} & 99.99--100\% \\
+ & \texttt{v80\_or1200} & 0 & +1.993 / +1.836 & +2.495 (3.8\,s) & +1.716 / +2.050 & +3.326 & 1.56 / 1.23 & 66.28 & 42.5$\times$ / 53.9$\times$ & \texttt{pop=0} \\
+ & \texttt{v80\_bgm} & 0 & $-0.749$ / \textbf{$-0.696$} & +0.355 (15.2\,s) & $-1.252$ / $-0.653$ & +1.375 & 7.33 / 7.10 & 181.47 & 24.8$\times$ / 25.6$\times$ & \texttt{pop=0} \\
+ & \texttt{v80\_rocket4\_med} & 0 & $-1.930$ / \textbf{$-1.832$} & +0.221 (76.7\,s) & $-2.472$ / $-1.787$ & +1.481 & 27.84 / 26.22 & 350.10 & 12.6$\times$ / 13.4$\times$ & \texttt{pop=0} \\
+ & \texttt{v80\_lstm} & 0 & +5.196 / +5.113 & +5.307 (22.6\,s) & +5.055 / +5.345 & +3.832 & 9.81 / 12.26 & 397.12 & 40.5$\times$ / 32.4$\times$ & \texttt{pop=0} \\
+ & \texttt{v80\_lu32pe} & 0 & $-26.203$ / \textbf{$-25.576$} & $-20.332$ (44.6\,s) & $-25.276$ / $-25.830$ & $-17.470$ & 20.05 / 38.10 & 1009.77 & 50.4$\times$ / 26.5$\times$ & \texttt{pop=1,161} \\
+ & \textbf{V80 GeoMean ($n=5$)} & \textbf{0/5} & \multicolumn{4}{c}{\textbf{2.11$\times$ vs.\ \rw{} v26.2 TD (better TNS on \texttt{lu32pe}); 4.77/2.48$\times$ vs.\ NTD}} & \multicolumn{2}{c}{\textbf{5/5 NTD \texttt{pop=0}}} & \textbf{30.63$\times$ NTD / 27.52$\times$ TD} & 99.99--100\% \\
 \midrule
-\textbf{Alveo U50} (US+ 2-SLR) & 5 benchmarks (\texttt{or1200}--\texttt{lu32pe}) & \textbf{0/5} & \multicolumn{4}{c}{2/5 beat \rw{}; 0/5 hold fail; up to 11,346 SLLs} & 9.0--150.9 & 31.7--366.1 & \textbf{3.99$\times$ (RW 3.80 / CU 2.84$\times$)} & \texttt{heavySLR} \\
-\textbf{VCU108} (US NTD) & 4 benchmarks (\texttt{or1200}--\texttt{lu32pe}) & \textbf{0/4} & \multicolumn{4}{c}{3/4 beat \rw{} \& 2/4 beat \cufr{} ($n=4$ full)} & 2.2--59.9 & 18.1--528.2 & \textbf{5.37$\times$ (RW 9.33 / CU 5.29$\times$)} & US NTD \\
+\textbf{Alveo U50} (US+ 2-SLR) & 5 benchmarks (\texttt{or1200}--\texttt{lu32pe}) & \textbf{0/5} & \multicolumn{4}{c}{2/5 beat \rw{}; 0/5 hold fail; up to 11,346 SLLs} & 9.0--150.9 & 31.7--366.1 & \textbf{3.99$\times$ (RW 3.49 / CU 2.51$\times$)} & \texttt{heavySLR} \\
+\textbf{VCU108} (US NTD) & 4 benchmarks (\texttt{or1200}--\texttt{lu32pe}) & \textbf{0/4} & \multicolumn{4}{c}{3/4 beat \rw{} \& 2/4 beat \cufr{} ($n=4$ full)} & 2.2--59.9 & 18.1--528.2 & \textbf{5.37$\times$ (RW 8.64 / CU 4.80$\times$)} & US NTD \\
 \bottomrule
 \end{tabular}%
 }%
 }
 \\[2pt]
-\raggedright\scriptsize $^*$GPU TD uses our zero-fitted frozen-constant EDIF engine (\texttt{--synthTiming}); RapidWright \texttt{v2025.1.3} \rw{}/\cufr{} run in NTD on Versal and UltraScale (all 4/4 VCU108 circuits complete), while RapidWright \texttt{v2026.2.0-beta} \rw{} provides native calibrated Versal TD. On V80, all open-source routers (including \rw{} \texttt{v2026.2}) exhibit hold violations (WHS $-0.19$ to $-0.38$\,ns) due to omitted post-route hold-delay insertion.
+\raggedright\scriptsize $^*$GPU TD uses our zero-fitted frozen-constant EDIF interface (\texttt{--synthTiming}); RapidWright \ver{v2025.1.3} \rw{}/\cufr{} run in NTD on Versal and UltraScale (all 4/4 VCU108 circuits complete), while RapidWright \texttt{v2026.2.0-beta} \rw{} provides native calibrated Versal TD (pure \texttt{Route design} times shown). On V80, all open-source routers (including \rw{} \ver{v2026.2}) exhibit hold violations (WHS $-0.19$ to $-0.38$\,ns) due to omitted post-route hold-delay insertion.
 \end{table*}
 
-On Versal Alveo V80, all five NTD benchmarks and four of five TD benchmarks converge with zero RapidWright Java repair ($\mathrm{over}=0$, Java \texttt{Nodes popped=0}, \expval{99.99\%--100\%} FEM retention). \tool{} achieves \expval{$30.63\times$} GeoMean solver speedup (\expval{$7.32\times$} end-to-end) over \viv{} in NTD mode (peaking at \expval{$50.4\times$} on \texttt{v80\_lu32pe}) and \expval{$27.52\times$} (\expval{$4.61\times$} end-to-end) with \texttt{--synthTiming} TD. Against RapidWright \texttt{v2026.2}'s native calibrated Versal TD \rw{}, \tool{} runs \expval{$3.10\times$} faster and improves \texttt{v80\_lu32pe} TNS by \expval{$+1,132$\,ns} (\expval{$-7144$} vs.\ \expval{$-8276$\,ns}). Native \rw{} \texttt{v2026.2} achieves stronger WNS on \texttt{bgm}, \texttt{rocket4\_med}, and \texttt{lu32pe} using its calibrated Versal delay tables, motivating direct \texttt{v2026.2} table export into \texttt{FEM2}. Across all \expval{4/4} VCU108 circuits, \tool{} achieves \expval{$5.37\times$} vs.\ \viv{}, \expval{$9.33\times$} vs.\ \rw{} (winning \expval{3/4} WNS), and \expval{$5.29\times$} vs.\ \cufr{}.
+On Versal Alveo V80, all 5 NTD and 4/5 TD runs converge with zero Java repair, with \texttt{Nodes popped=0} on those nine runs, \expval{1,161} popped nodes on \texttt{v80\_lu32pe} TD, and \expval{99.99\%--100\%} FEM retention, achieving \expval{$30.63\times$} NTD and \expval{$27.52\times$} TD solver speedups over \viv{}---corresponding to \expval{$7.32\times$} and \expval{$4.61\times$} end-to-end, with a \expval{$50.4\times$} peak. Against RapidWright \ver{v2026.2} native Versal TD \rw{}, \tool{} runs \expval{$2.11\times$} faster in solver time and improves \texttt{v80\_lu32pe} TNS by \expval{$+1,132$\,ns} from \expval{$-8276$} to \expval{$-7144$\,ns}, whereas its uncalibrated constant \texttt{--synthTiming} table trails \ver{v2026.2} WNS by \expval{$0.20$--$5.24$\,ns} and modestly lags NTD on 2/5 positive-slack circuits, confirming it as a portable zero-leakage timing interface pending \ver{v2026.2} table export into \texttt{FEM2}. On Alveo U50 and VCU108, \tool{} achieves matched solver speedups of \expval{$3.99\times / 3.49\times / 2.51\times$} and \expval{$5.37\times / 8.64\times / 4.80\times$} over \viv{}, \rw{}, and \cufr{}.
 
-\subsection{Ablations, CPU Multi-Core Scaling, Placement Robustness, and Footprint}
+\subsection{Ablations, Scaling, and Footprint}
 \label{sec:ablation}
 
-\paragraph{End-to-End Vivado STA Mechanism Ablations (Table~\ref{tab:ablation})}
-We ablate every core algorithmic component end-to-end through full \viv{} 2023.2 STA on \texttt{biriscv}, \texttt{lu32pe}, \texttt{mcml}, and \texttt{rocket2} under identical hardware and round budgets (controlled against the \texttt{v16b} baseline):
-\begin{itemize}
-    \item \emph{Pairwise expectation vs.\ hinge-quadratic and exact chain-rule gradient:} Replacing $\Phi_{\mathrm{pair}}$ with $(S_v-1)_+^2$ collapses convergence to \expval{75k--478k} overlaps. Replacing surrogate \eqref{eq:marginal} with exact chain-rule $h_{c,v}[\lambda(S_v-q_{i,v})+\mu_v]$ increases overlaps \expval{$214\times$--$292\times$} (\expval{3,213 / 9,442}) and degrades \viv{} WNS by \expval{$-0.86$ / $-7.51$\,ns} on \texttt{biriscv}/\texttt{lu32pe}.
-    \item \emph{Dynamic column generation (\texttt{frozenPool}) and pool size $K$:} Freezing pools after Round 1 leaves \expval{55k--308k} overlaps, forces \expval{102--866\,s} Java repair, and drops \viv{} WNS by \expval{$-1.24$ to $-10.49$\,ns}. Shrinking $K=6 \to 2 \to 1$ monotonically degrades \texttt{lu32pe} WNS (\expval{$-15.18 \to -17.27 \to -20.98$\,ns}).
-    \item \emph{Net sharing, finite-$T$ annealing, Gauss--Seidel, AHS, and Push-Aside:} Disabling intra-net sharing diverges (\expval{188k--896k} overlaps, \texttt{biriscv} WNS \expval{$-3.57$\,ns}). Setting $T \to 0$ raises overlaps \expval{$7\times$--$45\times$} and degrades \texttt{lu32pe} WNS by \expval{$-5.91$\,ns}; synchronous Jacobi raises overlaps \expval{$15\times$--$117\times$}; disabling AHS drops \texttt{lu32pe} WNS by \expval{$-4.42$\,ns}; disabling push-aside drops \texttt{mcml} WNS by \expval{$-0.94$\,ns}.
-\end{itemize}
+\paragraph{Unified Vivado STA Mechanism Ablations}
+Using the identical frozen binary across \texttt{biriscv}, \texttt{lu32pe}, \texttt{mcml}, and \texttt{rocket2} (Table~\ref{tab:ablation}), five trends stand out. First, replacing $\Phi_{\mathrm{pair}}$ with $(S_v-1)_+^2$, disabling intra-net sharing, or freezing pools after Round 1 via \texttt{frozen} all diverge with \expval{54.4k--641k} overlaps. Second, replacing surrogate \eqref{eq:marginal} with exact chain-rule $h_{c,v}[\lambda(S_v-q_{i,v})+\mu_v]$ increases overlaps \expval{$97\times$--$527\times$}, doubles runtime to \expval{104.0\,s} GM, and drops \texttt{lu32pe} and \texttt{rocket2} WNS by \expval{$-5.83$} and \expval{$-2.53$\,ns}. Third, shrinking $K=1$ degrades WNS on \expval{4/4} circuits by \expval{$-0.32$ to $-2.98$\,ns} with \expval{$16\times$--$41\times$} more overlaps. Fourth, setting $T\to 0$ via \texttt{mix=0} raises overlaps \expval{$6.4\times$--$12.3\times$} and drops \texttt{lu32pe} WNS by \expval{$-4.36$\,ns}, while Jacobi synchronization raises overlaps \expval{$9.6\times$--$29.0\times$}, doubles runtime to \expval{96.3\,s} GM, and drops \texttt{mcml} WNS by \expval{$-2.53$\,ns}. Fifth, disabling AHS degrades \texttt{lu32pe} and \texttt{mcml} WNS by \expval{$-1.41$} and \expval{$-0.44$\,ns}, and disabling push-aside degrades \expval{3/4} circuits by \expval{$-0.24$ to $-1.10$\,ns}.
 
 \begin{table}[t]
 \centering
-\caption{End-to-End Mechanism Ablations (Layer-1 FEM Overlaps / \viv{} 2023.2 STA WNS in ns; \texttt{div} = Diverged $>770$k Overlaps).}
+\caption{Unified Mechanism Ablations Using the Frozen Binary (Layer-1 FEM Overlaps / \viv{} 2023.2 STA WNS in ns; \texttt{div} = Non-Convergent $>54$k Overlaps).}
 \label{tab:ablation}
 {\color{blue!70!black}\renewcommand{\arraystretch}{0.88}%
 \resizebox{\columnwidth}{!}{%
-\begin{tabular}{@{}lcccc@{}}
+\begin{tabular}{@{}lccccc@{}}
 \toprule
-\textbf{Variant} & \texttt{biriscv} & \texttt{lu32pe} & \texttt{mcml} & \texttt{rocket2} \\
+\textbf{Variant} & \texttt{biriscv} & \texttt{lu32pe} & \texttt{mcml} & \texttt{rocket2} & \textbf{GM (s)} \\
 \midrule
-\textbf{Full (Ref.)} & \textbf{11 / $-0.05$} & \textbf{44 / $-15.18$} & \textbf{75 / $-8.25$} & \textbf{13 / $-0.12$} \\
-w/o Finite-$T$ (\texttt{mix=0}) & 172 / $-0.92$ & 311 / $-21.09$ & 580 / $-8.50$ & 583 / $-1.26$ \\
-w/o ColGen (\texttt{frozen}) & 54.8k / $-1.29$ & 201k / $-25.12$ & 186k / $-18.74$ & 308k / $-10.06$ \\
-w/o Sharing (\texttt{noShare}) & 188k / $-3.57$ & 821k / \texttt{div} & 780k / \texttt{div} & 896k / \texttt{div} \\
-Jacobi Sync (\texttt{jac=1}) & 400 / $+0.04$ & 1,299 / $-15.17$ & 1,157 / $-10.86$ & 1,519 / $-0.18$ \\
-Pool Cap $K=1$ & 662 / $-1.78$ & 953 / $-20.98$ & 2,807 / --- & 840 / --- \\
-w/o AHS (\texttt{noAHS}) & 31 / $-0.21$ & 45 / $-19.60$ & 129 / --- & 38 / --- \\
-Exact Grad ($h_{c,v}$) & 3,213 / $-0.91$ & 9,442 / $-22.69$ & 14.4k / --- & 30.4k / --- \\
-Quad Loss $(S_v{-}1)_+^2$ & 74.9k / \texttt{div} & 253k / \texttt{div} & 263k / \texttt{div} & 478k / \texttt{div} \\
+\textbf{Full (Ours)} & \textbf{25 / $-0.23$} & \textbf{100 / $-18.12$} & \textbf{150 / $-9.86$} & \textbf{60 / $-0.06$} & \textbf{47.9} \\
+w/o Push-Aside & 32 / $-0.48$ & 69 / $-19.22$ & 138 / $-9.39$ & 52 / $-0.29$ & 62.0 \\
+w/o AHS (\texttt{noAHS}) & 10 / $-0.25$ & 75 / $-19.53$ & 198 / $-10.30$ & 79 / $+0.10$ & 57.3 \\
+w/o Finite-$T$ (\texttt{mix=0}) & 214 / $-0.26$ & 642 / $-22.49$ & 1,139 / $-8.02$ & 737 / $-0.56$ & 68.6 \\
+Jacobi Sync (\texttt{jac=1}) & 421 / $+0.07$ & 1,243 / $-16.13$ & 1,440 / $-12.39$ & 1,742 / $-0.81$ & 96.3 \\
+Pool Cap $K=1$ & 933 / $-1.00$ & 1,586 / $-21.11$ & 4,215 / $-10.18$ & 2,445 / $-1.66$ & 75.6 \\
+Exact Grad ($h_{c,v}$)$^*$ & 3,271 / $-0.28$ & 9,695 / $-23.96$ & 14.6k / $-10.22$ & 31.6k / $-2.58$ & 104.0 \\
+w/o ColGen (\texttt{frozen}) & 54.4k / $-1.47$ & 188k / \texttt{div} & 185k / \texttt{div} & 307k / \texttt{div} & \texttt{div} \\
+w/o Sharing (\texttt{noShare}) & 197k / \texttt{div} & 438k / \texttt{div} & 393k / \texttt{div} & 628k / \texttt{div} & \texttt{div} \\
+Quad Loss $(S_v{-}1)_+^2$ & 78.7k / \texttt{div} & 321k / \texttt{div} & 346k / \texttt{div} & 641k / \texttt{div} & \texttt{div} \\
 \bottomrule
 \end{tabular}%
 }%
 }
+\\[1.5pt]
+\raggedright\scriptsize $^*$Evaluated under the identical frozen hyperparameter schedule; additive $\mu_v$ in exact $h_{c,v}$ differs in scale from multiplicative $(1+\mu_v)$ in \eqref{eq:marginal}.
 \end{table}
 
-\paragraph{CPU Multicore Scaling (\cufr{} 1--16t and \viv{} 4t vs.\ 8t)}
+\paragraph{Same-Host Xeon Scaling, 8-Thread CPU Cap, and \viv{} 8t}
 \label{sec:scaling}
-Pinning \cufr{} strictly to $t \in \{1, 2, 4, 8, 16\}$ dedicated cores via \texttt{taskset -c 0-(t-1)} on an idle host (Table~\ref{tab:scaling}) yields bit-identical wirelength yet saturates beyond 4--8 cores: \texttt{biriscv} caps at \expval{$1.83\times$}, \texttt{lu32pe} at \expval{$1.87\times$} (\expval{$1.32\times$} at 16t), and \texttt{rocket4\_med} slows by \expval{$31.5\%$} from 8t to 16t (\expval{$80.4 \to 105.7$\,s}), leaving single-GPU \tool{} \expval{$3.01\times$--\textbf{$4.27\times$}} faster than 16-core \cufr{}. Raising \viv{} from 4 to 8 threads (\texttt{general.maxThreads=8}) across five representative designs (\texttt{biriscv}, \texttt{dla\_small}, \texttt{rocket4\_med}, \texttt{lu32pe}, \texttt{gemm\_layer}) yields only \expval{$1.10\times$} GeoMean speedup (\expval{0.000\,ns} WNS change), leaving \tool{} \expval{\textbf{$6.99\times$}} faster than 8-thread \viv{} (\expval{$5.29\times$--$9.73\times$}).
+Pinning \cufr{} and \rw{} to 1--16 \emph{homogeneous physical cores} on NUMA~0 of our Xeon Platinum 8480C via \texttt{taskset -c 0-(t-1)} under pure \texttt{Route design} timing (Table~\ref{tab:scaling}) matches 1t \cufr{} to \rw{} within $\pm 8\%$ with bit-identical wirelength, yet \cufr{} saturates at \expval{$1.27\times$--$2.12\times$} by 4--16 cores, leaving same-host 1-GPU \tool{} \expval{$2.93\times$--$4.42\times$} faster than 16t \cufr{} and \expval{$4.84\times$--$6.20\times$} faster than 1t. Capping \tool{}'s Tier-2 OpenMP helper from 48 to \emph{8 threads} across six large circuits---\texttt{biriscv}, \texttt{rocket4\_med}, \texttt{lu32pe}, \texttt{mcml}, \texttt{lu64pe}, and \texttt{gemm\_layer}---adds only \expval{$1.25\times$--$1.29\times$} GeoMean solver overhead, ranging from \expval{$1.02\times$--$1.06\times$} on \texttt{biriscv} to \expval{$1.19\times$--$1.24\times$} on \texttt{gemm\_layer}, proving independence from 48-core hosts. Raising \viv{} from 4t to 8t on a 5-design subset---\texttt{biriscv}, \texttt{dla\_small}, \texttt{rocket4\_med}, \texttt{lu32pe}, and \texttt{gemm\_layer}---yields \expval{$1.10\times$} speedup with \expval{0.000\,ns} WNS delta, leaving \tool{} \expval{\textbf{$6.99\times$}} faster than 8t \viv{}, spanning \expval{$5.29\times$--$9.73\times$}.
 
 \begin{table}[t]
 \centering
-\caption{True \texttt{taskset -c} Multicore \cufr{} Scaling (Wall-Clock s / Speedup vs.\ 1t) vs.\ Single-GPU \tool{} (\texttt{v18e}).}
+\caption{Same-Host Xeon 8480C Core Scaling (\texttt{Route design} s / vs.\ 1t; Ours = 1-GPU s / vs.\ 16t).}
 \label{tab:scaling}
 {\color{blue!70!black}%
 \resizebox{\columnwidth}{!}{%
-\begin{tabular}{@{}lcccccc@{}}
+\begin{tabular}{@{}lccccccc@{}}
 \toprule
-\textbf{Circuit} & \textbf{1t} & \textbf{2t} & \textbf{4t} & \textbf{8t} & \textbf{16t} & \textbf{Ours (1 GPU)} \\
+\textbf{Circuit} & \textbf{\rw{} 1t} & \textbf{CU 1t} & \textbf{CU 2t} & \textbf{CU 4t} & \textbf{CU 8t} & \textbf{CU 16t} & \textbf{Ours (1 GPU)} \\
 \midrule
-\texttt{biriscv} & 104.0 (1.0$\times$) & 101.9 (1.02$\times$) & 74.0 (1.41$\times$) & 56.8 (1.83$\times$) & 60.5 (1.72$\times$) & \textbf{20.1\,s (5.18$\times$ vs.\ 1t)} \\
-\texttt{lu32pe} & 330.5 (1.0$\times$) & 363.0 (0.91$\times$) & 264.6 (1.25$\times$) & 176.5 (1.87$\times$) & 250.3 (1.32$\times$) & \textbf{58.6\,s (5.64$\times$ vs.\ 1t)} \\
-\texttt{rocket4\_med} & 221.4 (1.0$\times$) & 189.6 (1.17$\times$) & 120.5 (1.84$\times$) & 80.4 (2.75$\times$) & 105.7 (2.09$\times$) & \textbf{33.4\,s (6.64$\times$ vs.\ 1t)} \\
+\texttt{biriscv} & 104.6 & 97.3 (1.0$\times$) & 78.3 (1.24$\times$) & 76.0 (1.28$\times$) & 74.2 (1.31$\times$) & 72.2 (1.35$\times$) & \textbf{20.1 (3.59$\times$)} \\
+\texttt{lu32pe} & 325.8 & 328.2 (1.0$\times$) & 287.7 (1.14$\times$) & 263.7 (1.24$\times$) & 251.7 (1.30$\times$) & 258.8 (1.27$\times$) & \textbf{58.6 (4.42$\times$)} \\
+\texttt{rocket4\_med} & 226.5 & 207.2 (1.0$\times$) & 134.8 (1.54$\times$) & 97.7 (2.12$\times$) & 103.3 (2.01$\times$) & 97.7 (2.12$\times$) & \textbf{33.4 (2.93$\times$)} \\
 \bottomrule
 \end{tabular}%
 }%
 }
 \end{table}
 
-\paragraph{Placement Robustness, Footprint, and Stage Breakdown}
-Across seven contrasting \viv{} placement directives (\texttt{Quick} and \texttt{ExtraNetDelay\_high} on \texttt{biriscv}, \texttt{dla\_small}, \texttt{lu32pe}, \texttt{rocket4\_med}), \tool{} achieves \expval{0} signal errors on \expval{7/7}, winning \expval{6/7} WNS vs.\ \rw{} (up to \expval{$+6.94$\,ns}) and \expval{5/7} TNS vs.\ \cufr{}; on \textsc{DREAMPlaceFPGA}~\cite{rajarathnam2023dreamplacefpga} ISPD 2016~\cite{yang2016ispd} \texttt{FPGA-example1}, it routes legally in \expval{3.79\,s} (\expval{$10.4\times$} vs.\ \viv{} \expval{39.38\,s}). Across the \expval{24} mutually legal ZCU106 designs, \tool{} incurs \expval{$+9.87\%$} mean wirelength overhead vs.\ \rw{} (median \expval{$+9.29\%$}), within $\le \expval{\textbf{2.78\,GB}}$ process VRAM across all \expval{51} runs (\texttt{gemm\_layer}: \expval{2.78\,GB}; \texttt{v80\_lstm}: \expval{2.03\,GB}). On \texttt{gemm\_layer} (\expval{104.2\,s}), Tier-1 warps take \expval{22.2\%} (\expval{23.2\,s}), zero-hash-gather PCIe sync \expval{0.5\%} (\expval{0.53\,s}), the $<0.5\%$ Tier-2 tail \expval{24.4\%} (\expval{25.4\,s}), mean-field/sweep \expval{14.2\%} (\expval{14.8\,s}), and L2/push-aside \expval{28.5\%} (\expval{29.7\,s}). Including RapidWright Java export/import (\expval{3--218\,s}), full end-to-end \tool{} still achieves \expval{$3.29\times$} GeoMean speedup over 4-thread \viv{} across all \expval{41} designs (\expval{$3.47\times$} ZCU106, \expval{$7.32\times$} V80 NTD), motivating native C++ RRG loading.
+\paragraph{Placement Robustness, Footprint, Wirelength, and End-to-End Breakdown}
+Across seven contrasting \viv{} placement directives---\texttt{Quick} and \texttt{ExtraNetDelay\_high} on \texttt{biriscv}, \texttt{dla\_small}, \texttt{lu32pe}, and \texttt{rocket4\_med}---using the same frozen binary, \tool{} achieves \expval{0} signal errors on \expval{7/7}, winning \expval{4/7} WNS vs.\ \rw{} by up to \expval{$+4.95$\,ns} and matching or beating \expval{5/7} TNS vs.\ both \rw{} and \cufr{} by up to \expval{$+1,905$\,ns} on \texttt{lu32pe}. On ISPD 2016~\cite{yang2016ispd} \texttt{FPGA-example1} on \texttt{xcvu095} using \textsc{DREAMPlaceFPGA}~\cite{rajarathnam2023dreamplacefpga} and \viv{} placements, the GPU solver reaches \expval{0--1} signal overlaps in \expval{3.65--6.02\,s} vs.\ \expval{39.4\,s} for \viv{}, though synthetic unrouted clock and static pins prevent full \viv{} signoff across all RapidWright routers. Across the \expval{24} legal ZCU106 circuits, \tool{} incurs \expval{$+9.87\%$} mean wirelength overhead vs.\ \rw{}, with a \expval{$+9.29\%$} median---a direct speed--wirelength trade-off from wider 2k--32k mini-batches and \texttt{maxPop}=8k early detours---within $\le \expval{\textbf{2.78\,GB}}$ VRAM across all \expval{51} runs, peaking at \expval{2.78\,GB} on \texttt{gemm\_layer} and \expval{2.03\,GB} on \texttt{v80\_lstm}. On \texttt{gemm\_layer} at \expval{104.2\,s}, Tier-1 takes \expval{22.2\%} or \expval{23.2\,s}, PCIe sync \expval{0.5\%} or \expval{0.53\,s}, the $<0.5\%$ Tier-2 tail \expval{24.4\%} or \expval{25.4\,s}, mean-field and sweep \expval{14.2\%} or \expval{14.8\,s}, L2 and push-aside \expval{28.5\%} or \expval{29.7\,s}, and STA, decode, and control \expval{10.2\%} or \expval{10.6\,s}. Including \expval{3--218\,s} of Java export and import, full end-to-end \tool{} achieves \expval{$3.11\times$} vs.\ \viv{} across all \expval{41} designs---\expval{$3.29\times$} with V80 NTD, \expval{$3.47\times$} on ZCU106, and \expval{$7.32\times$} on V80 NTD---and \expval{$2.66\times$ / $1.33\times$} end-to-end vs.\ \rw{} / 8t \cufr{} across \expval{38} legal designs: \expval{$3.12\times$ / $1.34\times$} on ZCU106, \expval{$3.76\times$ / $2.13\times$} on VCU108, \expval{$1.49\times$ / $1.11\times$} on U50, and \expval{$1.65\times$ / $1.03\times$} on V80 NTD, whereas V80 TD end-to-end is \expval{$0.52\times$} of \rw{} \ver{v2026.2} due to 15.4M-node Java RRG I/O, motivating native C++ RRG loading.
 
 % ============================================================================
 \section{Related Work}
 \label{sec:related}
 
-Classical FPGA routers build on PathFinder~\cite{mcmurchie1995pathfinder}, refined in VPR~\cite{betz1997vpr}, VTR 8/9~\cite{murray2020vtr8,elgammal2025vtr9}, and AIR~\cite{murray2020air}. RapidWright~\cite{lavin2018rapidwright} brought commercial-fabric routing to open source via \rw{}~\cite{wang2022rwroute} (adding Versal timing in \texttt{v2026.2}). Parallel CPU routers explored optimistic synchronization~\cite{moctar2014parallel}, Lagrangian relaxation~\cite{shen2015paralar}, spatial partitioning~\cite{gort2010pararoute,hoo2015parafpga}, and deterministic RPTT in \cufr{}~\cite{zang2024cufr}. Recently, \textsc{DiffRouter}~\cite{gao2026diffrouter} applied GPU edge-probability optimization on a simplified UltraScale graph without timing closure. In contrast, \tool{} optimizes connected $K=6$ path simplices using exact pairwise expectations inspired by Free-Energy Machines~\cite{shen2025fem}, paired with closed-loop STA push-aside polish across three commercial FPGA generations.
+Classical FPGA routers build on PathFinder~\cite{mcmurchie1995pathfinder}, refined in VPR~\cite{betz1997vpr}, VTR 8/9~\cite{murray2020vtr8,elgammal2025vtr9}, and AIR~\cite{murray2020air}. RapidWright~\cite{lavin2018rapidwright} enabled commercial-fabric open-source routing via \rw{}~\cite{wang2022rwroute}, later adding Versal timing in \ver{v2026.2}. Parallel CPU routers explored optimistic synchronization~\cite{moctar2014parallel}, Lagrangian relaxation~\cite{shen2015paralar}, spatial partitioning~\cite{gort2010pararoute,hoo2015parafpga}, and deterministic RPTT in \cufr{}~\cite{zang2024cufr}. Recently, \textsc{DiffRouter}~\cite{gao2026diffrouter} applied GPU edge-probability optimization on a simplified UltraScale graph without timing closure. \tool{} instead optimizes connected $K=6$ path simplices via exact pairwise expectations inspired by Free-Energy Machines~\cite{shen2025fem}, with closed-loop STA polish across three commercial FPGA generations.
 
 % ============================================================================
 \section{Conclusion}
 \label{sec:conclusion}
 
-We demonstrated that continuous relaxation over compact path simplices breaks the synchronization wall of FPGA detailed routing. By replacing hinge excess penalties with exact pairwise overlap expectations and criticality-modulated annealing, \tool{} achieves \expval{100\%} legality across \expval{41} commercial benchmarks within \expval{2.78\,GB} VRAM, delivering \expval{$8.88\times$} / \expval{$7.14\times$} / \expval{$3.56\times$} GeoMean solver speedups over 4-thread \viv{}, \rw{}, and 8-thread \cufr{}.
+Continuous relaxation over compact path simplices breaks the synchronization wall of FPGA detailed routing. Replacing hinge penalties with exact pairwise overlap expectations and criticality-modulated annealing, \tool{} achieves \expval{100\%} legality across \expval{41} commercial benchmarks within \expval{2.78\,GB} VRAM. Under matched solver-only timing, it delivers GeoMean speedups of \expval{$8.76\times$} over 4t \viv{}, \expval{$8.88\times$} with Versal NTD, and \expval{$6.99\times$} vs.\ 8t \viv{} on a 5-design subset, plus \expval{$5.93\times$} over \rw{} and \expval{$2.77\times$} over 8t \cufr{} across \expval{38} legal designs.
 
-\emph{Scope, Trade-Offs, and Limitations.} \tool{} is most effective on large, timing-constrained circuits (scaling past 1M connections where CPU open-source routers fail legality), trading \expval{$+9.87\%$} mean wirelength overhead vs.\ \rw{} for massive GPU parallelism. End-to-end speedup (\expval{$3.29\times$} vs.\ \viv{}) is currently bounded by RapidWright Java I/O rather than GPU compute. Three remaining failure modes guide future work: (1)~static delay models lag commercial physical-RC timing on deep carry chains (\texttt{lu32pe}/\texttt{mcml}) and tight-clock closure, motivating calibrated \texttt{v2026.2} table export; (2)~omitted post-route hold-delay insertion leaves hold violations on Versal V80; and (3)~dense cross-SLR Laguna contention (\texttt{u50\_lstm}) still requires fine wave granularity. Native C++ RRG loading, calibrated multi-architecture timing tables, and integrated hold fixing are our immediate next steps.
+\emph{Scope, Trade-Offs, and Limitations.} \tool{} excels on large, timing-constrained fabrics past 1M connections, trading \expval{$+9.87\%$} mean wirelength overhead vs.\ \rw{} for wide-batch GPU parallelism. Full end-to-end speedups of \expval{$3.11\times$} vs.\ \viv{}, \expval{$2.66\times$} vs.\ \rw{}, and \expval{$1.33\times$} vs.\ \cufr{} remain bounded by RapidWright Java I/O. Three remaining limitations guide next steps: static and uncalibrated delay models lag commercial physical-RC timing on deep carry chains like \texttt{lu32pe} and \texttt{mcml} as well as Versal TD, motivating \ver{v2026.2} table export; omitted post-route hold-delay insertion leaves Versal V80 hold violations; and dense cross-SLR Laguna contention on \texttt{u50\_lstm} plus extreme synthetic ISPD pin congestion motivate finer wave granularity, LUT pin swapping, and native C++ RRG loading.
 
 \clearpage
 \bibliographystyle{ACM-Reference-Format}

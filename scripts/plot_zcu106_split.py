@@ -64,8 +64,8 @@ for b in ORDER:
     r_wns.append(rw.get("wns", 0.0) if ok_open else 0.0)
     c_wns.append(c8.get("wns", 0.0) if ok_open else 0.0)
     g_s.append(g["gpu_total_s"])
-    r_s.append(rw.get("wall_s", 1.0) if ok_open else 1.0)
-    c_s.append(c8.get("wall_s", 1.0) if ok_open else 1.0)
+    r_s.append(rw.get("route_design_s", rw.get("wall_s", 1.0)) if ok_open else 1.0)
+    c_s.append(c8.get("route_design_s", c8.get("wall_s", 1.0)) if ok_open else 1.0)
     v_s.append(vv["wall_s"])
     legal.append(ok_open)
 
@@ -89,8 +89,8 @@ t5_viv, t5_rw, t5_c8 = [], [], []
 for b, tr in MASTER["tight5"].items():
     tg = tr["tight_v18e"]["gpu_total_s"]
     t5_viv.append(tr["tight_vivado"]["wall_s"] / tg)
-    t5_rw.append(tr["tight_rw"]["wall_s"] / tg)
-    t5_c8.append(tr["tight_cufr8"]["wall_s"] / tg)
+    t5_rw.append(tr["tight_rw"]["route_design_s"] / tg)
+    t5_c8.append(tr["tight_cufr8"]["route_design_s"] / tg)
 
 # STRICT 3-SIZE UNIFIED TYPOGRAPHY + PURE BLACK TEXT
 F_LARGE = 12.0   # (a), (b)
@@ -99,8 +99,8 @@ F_SMALL = 7.8    # bar-top values, annotations, callouts
 C_BLACK = "#000000"
 
 plt.rcParams.update({
-    "font.family": "serif",
-    "font.serif": ["Linux Libertine O", "Libertinus Serif", "Times New Roman", "DejaVu Serif"],
+    "font.family": "sans-serif",
+    "font.sans-serif": ["Libertinus Sans", "Linux Biolinum O", "DejaVu Sans"],
     "mathtext.fontset": "stix",
     "font.size": F_MED,
     "axes.labelsize": F_MED,
@@ -161,8 +161,9 @@ ax1.bar(x + w1, sp_cufr_plot, width=w1, color=C_AMBER, edgecolor="white", linewi
 
 for i in range(N):
     if not legal[i]:
-        ax1.text(x[i] + 0.5 * w1, 0.55, "fail", ha="center", va="bottom",
-                 fontsize=F_SMALL, style="italic", color=C_BLACK, zorder=6)
+        tag = "OOM\n/TO" if names[i] == "rocket4_full" else "fail"
+        ax1.text(x[i] + 0.50 * w1, 0.55, tag, ha="center", va="bottom",
+                 fontsize=F_SMALL, style="italic", color=C_BLACK, linespacing=0.90, zorder=6)
     clipped = []
     for val, dx_b, ok in [
         (sp_viv[i], -w1, True),
@@ -180,18 +181,18 @@ for i in range(N):
                  fontsize=F_SMALL, fontweight="bold", color=C_BLACK, zorder=6)
 
 ax1.axhline(1.0, color=C_SLATE, linestyle="--", linewidth=0.8, zorder=2)
-ax1.set_ylim(0, 23.2)
+ax1.set_ylim(0, 24.5)
 ax1.set_yticks([0, 5, 10, 15, 18])
 ax1.set_yticklabels(["0", "5×", "10×", "15×", "18×"])
 ax1.set_ylabel("Speedup (×)")
 ax1.set_xticks(x)
 ax1.set_xticklabels([])
 ax1.tick_params(axis="x", length=2.5)
-ax1.text(4.0, 21.8, "Massive (≥60k nets)", fontsize=F_SMALL, style="italic", color=C_BLACK, va="top", ha="center",
+ax1.text(4.0, 23.0, "Massive (≥60k nets)", fontsize=F_SMALL, style="italic", color=C_BLACK, va="top", ha="center",
          bbox=dict(boxstyle="round,pad=0.18", fc=C_TINT, ec="none", alpha=0.85))
-ax1.legend(loc="upper center", bbox_to_anchor=(0.64, 1.01), ncol=1, frameon=True, facecolor="white", edgecolor=C_GRID,
-           framealpha=0.94, fontsize=F_MED, handlelength=1.15, handletextpad=0.45,
-           borderpad=0.28, labelspacing=0.15)
+ax1.legend(loc="upper right", ncol=3, frameon=True, facecolor="white", edgecolor=C_GRID,
+           framealpha=0.94, fontsize=F_MED, handlelength=1.1, handletextpad=0.4,
+           columnspacing=0.85, borderpad=0.28)
 ax1.text(0.5, -0.145, "(a)", transform=ax1.transAxes, fontsize=F_LARGE, fontweight="bold",
          color=C_BLACK, ha="center", va="top")
 
@@ -215,7 +216,8 @@ ax2.bar(x + w2 / 2, dw_cufr_plot, width=w2, color=C_AMBER, edgecolor="white", li
 
 for i in range(N):
     if not legal[i]:
-        ax2.text(x[i], 0.14, "fail", ha="center", va="bottom",
+        tag = "OOM/TO" if names[i] == "rocket4_full" else "fail"
+        ax2.text(x[i], 0.14, tag, ha="center", va="bottom",
                  fontsize=F_SMALL, style="italic", color=C_BLACK, zorder=6)
         continue
     if dw_rw[i] > HI:
@@ -278,9 +280,9 @@ def plot_sc(times, color, marker, label, use_all=False, lw=1.7, ms=5.0, z=3, ls=
 plot_sc(v_s, C_PETROL, "s", "Vivado 2023.2 (4t)", use_all=True, ms=4.7, z=3)
 plot_sc(r_s, C_TEAL, "^", "RWRoute 1t", use_all=False, ms=5.2, z=4)
 plot_sc(c_s, C_SLATE, "D", "CUFR 8t (idle)", use_all=False, ms=4.6, z=5)
-plot_sc(g_s, C_AMBER, "o", "GPU-FEMRoute", use_all=True, lw=2.2, ms=6.0, z=6, ls="-")
+plot_sc(g_s, C_AMBER, "o", "FEMRoute", use_all=True, lw=2.2, ms=6.0, z=6, ls="-")
 
-ax_s.fill_between(xs_fit, fits["GPU-FEMRoute"], fits["RWRoute 1t"], color=C_TEAL, alpha=0.09, zorder=1)
+ax_s.fill_between(xs_fit, fits["FEMRoute"], fits["RWRoute 1t"], color=C_TEAL, alpha=0.09, zorder=1)
 
 idx_gemm = names.index("gemm_layer")
 ax_s.annotate(f"gemm_layer (1.04M)\n{g_s[idx_gemm]:.0f} s vs. {v_s[idx_gemm]:.0f} s Vivado",
@@ -297,7 +299,7 @@ ax_s.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{int(v)} s" if v >= 
 ax_s.set_xlim(3.5, 1450)
 ax_s.set_ylim(0.35, 2600)
 ax_s.set_xlabel("Routed Connections (log scale)")
-ax_s.set_ylabel("Solver / Baseline Runtime (s)")
+ax_s.set_ylabel("Solver Runtime (s)")
 ax_s.grid(True, which="major", linestyle="-", color=C_GRID, linewidth=0.55, zorder=0)
 ax_s.legend(loc="upper left", frameon=True, facecolor="white", edgecolor=C_GRID, framealpha=0.94,
             fontsize=F_MED, handlelength=1.45, labelspacing=0.24, borderpad=0.32)

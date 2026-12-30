@@ -32,8 +32,8 @@ F_SMALL = 7.8    # bar-top values, annotations
 C_BLACK = "#000000"
 
 plt.rcParams.update({
-    "font.family": "serif",
-    "font.serif": ["Linux Libertine O", "Libertinus Serif", "Times New Roman", "DejaVu Serif"],
+    "font.family": "sans-serif",
+    "font.sans-serif": ["Libertinus Sans", "Linux Biolinum O", "DejaVu Sans"],
     "mathtext.fontset": "stix",
     "font.size": F_MED,
     "axes.labelsize": F_MED,
@@ -120,13 +120,13 @@ ax_a.set_xlim(-0.52, 4.52)
 ax_a.set_xticks(x)
 ax_a.set_xticklabels([r[0] for r in BENCH_SP], fontsize=F_MED)
 ax_a.set_ylabel("Speedup vs. Vivado 2023.2 (×)")
-ax_a.set_ylim(0, 46.8)
+ax_a.set_ylim(0, 48.0)
 ax_a.set_yticks([0, 10, 20, 30, 40])
 ax_a.set_yticklabels(["0", "10×", "20×", "30×", "40×"])
 ax_a.grid(axis="y", linestyle="-", color=C_GRID, linewidth=0.55, zorder=1)
-ax_a.legend(loc="upper center", bbox_to_anchor=(0.56, 1.00), ncol=2, frameon=True, facecolor="white", edgecolor=C_GRID,
+ax_a.legend(loc="upper right", ncol=2, frameon=True, facecolor="white", edgecolor=C_GRID,
             framealpha=0.94, fontsize=F_MED, handlelength=1.1, handletextpad=0.4,
-            columnspacing=0.85, borderpad=0.30)
+            columnspacing=0.80, borderpad=0.28)
 ax_a.text(0.5, -0.32, "(a)", transform=ax_a.transAxes, fontsize=F_LARGE, fontweight="bold",
           color=C_BLACK, ha="center", va="top")
 
