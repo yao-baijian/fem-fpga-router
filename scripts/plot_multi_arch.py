@@ -77,14 +77,14 @@ gm_zcu = gmean([r["vivado"]["wall_s"] / r["gpu_v18e"]["gpu_total_s"] for r in MA
 gm_v80_td = gmean([r[4] for r in BENCH_SP])
 gm_v80_nt = gmean([r[5] for r in BENCH_SP])
 
-fig = plt.figure(figsize=(10.5, 3.15), dpi=300)
+fig = plt.figure(figsize=(10.5, 2.55), dpi=300)
 fig.patch.set_facecolor("white")
 gs = GridSpec(1, 2, figure=fig, width_ratios=[1.48, 0.82], wspace=0.21)
 ax_a = fig.add_subplot(gs[0, 0])
 ax_b = fig.add_subplot(gs[0, 1])
 
 # --- Panel (a): Per-Circuit Speedup vs Vivado across 4 Architectures ---
-CAP_A = 40.0
+CAP_A = 36.0
 x = np.arange(len(BENCH_SP))
 w_a = 0.125
 step_a = 0.185
@@ -120,14 +120,14 @@ ax_a.set_xlim(-0.52, 4.52)
 ax_a.set_xticks(x)
 ax_a.set_xticklabels([r[0] for r in BENCH_SP], fontsize=F_MED)
 ax_a.set_ylabel("Speedup vs. Vivado 2023.2 (×)")
-ax_a.set_ylim(0, 48.0)
-ax_a.set_yticks([0, 10, 20, 30, 40])
-ax_a.set_yticklabels(["0", "10×", "20×", "30×", "40×"])
+ax_a.set_ylim(0, 44.5)
+ax_a.set_yticks([0, 10, 20, 30, 36])
+ax_a.set_yticklabels(["0", "10×", "20×", "30×", "36×"])
 ax_a.grid(axis="y", linestyle="-", color=C_GRID, linewidth=0.55, zorder=1)
-ax_a.legend(loc="upper right", ncol=2, frameon=True, facecolor="white", edgecolor=C_GRID,
-            framealpha=0.94, fontsize=F_MED, handlelength=1.1, handletextpad=0.4,
-            columnspacing=0.80, borderpad=0.28)
-ax_a.text(0.5, -0.32, "(a)", transform=ax_a.transAxes, fontsize=F_LARGE, fontweight="bold",
+ax_a.legend(loc="upper center", bbox_to_anchor=(0.48, 1.01), ncol=2, frameon=True, facecolor="white", edgecolor=C_GRID,
+            framealpha=0.94, fontsize=F_SMALL, handlelength=1.05, handletextpad=0.35,
+            columnspacing=0.65, borderpad=0.22)
+ax_a.text(0.5, -0.36, "(a)", transform=ax_a.transAxes, fontsize=F_LARGE, fontweight="bold",
           color=C_BLACK, ha="center", va="top")
 
 # --- Panel (b): Aggregate GeoMean Speedup Across Architectures (both V80 TD & NTD) ---
@@ -153,7 +153,7 @@ ax_b.set_xlim(-0.58, 4.58)
 ax_b.set_xticks(xb)
 ax_b.set_xticklabels(arch_labels, fontsize=F_SMALL)
 ax_b.set_ylabel("GeoMean Speedup (×)")
-ax_b.set_ylim(0, 36.8)
+ax_b.set_ylim(0, 36.2)
 ax_b.set_yticks([0, 10, 20, 30])
 ax_b.set_yticklabels(["0", "10×", "20×", "30×"])
 ax_b.grid(axis="y", linestyle="-", color=C_GRID, linewidth=0.55, zorder=1)
@@ -162,11 +162,11 @@ ax_b.legend(handles=[
     Patch(facecolor=C_V80_TD, edgecolor="white", label="Versal V80 TD"),
     Patch(facecolor=C_V80, edgecolor="white", label="Versal V80 NTD"),
 ], loc="upper left", frameon=True, facecolor="white", edgecolor=C_GRID, framealpha=0.94,
-   fontsize=F_MED, handlelength=1.05, handletextpad=0.4, borderpad=0.28, labelspacing=0.20)
-ax_b.text(0.5, -0.32, "(b)", transform=ax_b.transAxes, fontsize=F_LARGE, fontweight="bold",
+   fontsize=F_MED, handlelength=1.05, handletextpad=0.4, borderpad=0.25, labelspacing=0.18)
+ax_b.text(0.5, -0.36, "(b)", transform=ax_b.transAxes, fontsize=F_LARGE, fontweight="bold",
           color=C_BLACK, ha="center", va="top")
 
-fig.subplots_adjust(left=0.068, right=0.992, top=0.975, bottom=0.245)
+fig.subplots_adjust(left=0.068, right=0.992, top=0.975, bottom=0.285)
 out_dir = f"{ROOT}/docs/figures"
 os.makedirs(out_dir, exist_ok=True)
 plt.savefig(f"{out_dir}/multi_arch_comparison.png", dpi=300, bbox_inches="tight", pad_inches=0.04)

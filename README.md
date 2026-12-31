@@ -9,9 +9,13 @@
 
 All evaluations operate directly on real **AMD/Xilinx commercial FPGA device databases** via RapidWright (starting from identical placement- and pin-locked unrouted `start.dcp` checkpoints with zero Vivado routing leakage) and are independently audited by **Vivado 2023.2** with **zero routing assist** for physical legality and setup/hold static timing analysis (STA). All speedups in Tables 1–2 enforce strict **apples-to-apples matched solver-only timing** excluding checkpoint I/O for every router (`Vivado route_design`, `RWRoute`/`CUFR Route design`, and `FEMRoute` GPU+CPU solver time), with full end-to-end wall-clock speedups also reported.
 
+![Motivating Two-Net Contention Example](docs/figures/motivation_example.png)
+
+*Figure 1: Motivating two-net contention example: (a) critical Net 1 ($s_1 \to \{t_1, t_1'\}$) shares trunk wire $u$ across its branches while contending with slack-rich Net 2 ($s_2 \to t_2$) on wire $v$; (b) discrete parallel updates oscillate in lockstep and quadratic hinge loss $(S_v - 1)_+^2$ vanishes at $S_v = 1$, whereas pairwise conflict expectation $\Phi_{\mathrm{pair}}(v)$ yields a non-zero separating gradient and timing-aware cooling ($T_1 < T_2$) locks Net 1 onto $v$. Reproducible via `python3 scripts/plot_motivation.py`.*
+
 ![FEMRoute Architecture Overview](docs/figures/architecture_overview.png)
 
-*Figure 1: Overview of the `FEMRoute` architecture: (a) path-simplex mean-field relaxation on the FPGA RRG illustrating our two-net contention example, (b) lock-free 1,024-warp GPU / CPU engine with Gauss–Seidel waves, three-layer legalization, and transactional push-aside polish, and (c) unified multi-architecture `FEM2` bridge with zero-assist Vivado 2023.2 signoff.*
+*Figure 2: Overview of the `FEMRoute` solver architecture: (a) outer FEM relaxation over dynamic path pools with Gauss–Seidel waves and dual/STA updates, (b) lock-free GPU/CPU engine, three-layer legalization, and push-aside polish, and (c) multi-architecture `FEM2` bridge to Vivado 2023.2 signoff. Reproducible via `python3 scripts/plot_architecture.py`.*
 
 ---
 
@@ -44,11 +48,11 @@ All evaluations operate directly on real **AMD/Xilinx commercial FPGA device dat
 
 ![Per-circuit speedup and Vivado STA WNS delta across all 27 UltraScale+ circuits](docs/figures/zcu106_per_circuit.png)
 
-*Figure 2: Per-circuit evaluation across all 27 UltraScale+ (`xczu7ev`) circuits (`0` signal errors, `0` assist; `†` marks `RWRoute`/`CUFR` legality failure or JVM OOM): (a) matched solver-only speedup vs. baselines and (b) Vivado 2023.2 $\Delta\mathrm{WNS}$. Reproducible via `python3 scripts/plot_zcu106_split.py`.*
+*Figure 3: Per-circuit evaluation across all 27 UltraScale+ (`xczu7ev`) circuits (`0` signal errors; `†` marks `RWRoute`/`CUFR` legality failure or JVM OOM): (a) core routing speedup vs. baselines and (b) Vivado 2023.2 $\Delta\mathrm{WNS}$. Reproducible via `python3 scripts/plot_zcu106_split.py`.*
 
 ![UltraScale+ log-log runtime scaling and tier geometric-mean speedups](docs/figures/zcu106_scaling_summary.png)
 
-*Figure 3: UltraScale+ scaling and aggregate performance under matched solver-only timing: (a) log–log runtime scaling up to `1.04M` connections ($\propto C^{0.86}$ vs. `RWRoute` $\propto C^{0.94}$ and `CUFR` $\propto C^{1.00}$) and (b) geometric-mean speedups across benchmark tiers.*
+*Figure 4: UltraScale+ scaling and aggregate performance in core routing time: (a) log–log runtime scaling up to `1.04M` connections ($\propto C^{0.86}$ vs. `RWRoute` $\propto C^{0.94}$ and `CUFR` $\propto C^{1.00}$) and (b) geometric-mean speedups across benchmark tiers.*
 
 ### Table 1: Aggregate Cross-Architecture Summary (Matched Solver-Only Timing, Frozen `v0.18`)
 
@@ -110,7 +114,7 @@ Metrics are ordered strictly by priority: **① Signal Legality → ② Vivado 2
 
 ![FEMRoute Multi-Architecture Speedup across VCU108, Alveo U50, ZCU106, and Alveo V80](docs/figures/multi_arch_comparison.png)
 
-*Figure 4: Multi-architecture verification across UltraScale (`VCU108`), UltraScale+ (`ZCU106` 1-SLR and `Alveo U50` 2-SLR HBM with Laguna SLLs), and Versal HBM ACAP (`Alveo V80`, both NTD and `--synthTiming` TD). Reproducible via `python3 scripts/plot_multi_arch.py`.*
+*Figure 5: Multi-architecture verification across UltraScale (`VCU108`), UltraScale+ (`ZCU106` 1-SLR and `Alveo U50` 2-SLR HBM with Laguna SLLs), and Versal HBM ACAP (`Alveo V80`, both NTD and `--synthTiming` TD). Reproducible via `python3 scripts/plot_multi_arch.py`.*
 
 ### Table 2: Multi-Architecture Suite (`VCU108`, `Alveo U50`, `Alveo V80`, Matched Solver-Only)
 

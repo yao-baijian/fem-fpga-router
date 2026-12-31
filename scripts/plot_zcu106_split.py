@@ -254,7 +254,7 @@ plt.close(fig)
 # FIGURE 3: Compact 1x2 Scaling (a) & GeoMean Summary (b), width = 10.5 in
 # =========================================================================
 fig2, (ax_s, ax_g) = plt.subplots(
-    1, 2, figsize=(10.5, 3.15), dpi=300,
+    1, 2, figsize=(10.5, 2.55), dpi=300,
     gridspec_kw={"width_ratios": [1.48, 0.82], "wspace": 0.21},
 )
 fig2.patch.set_facecolor("white")
@@ -303,7 +303,7 @@ ax_s.set_ylabel("Solver Runtime (s)")
 ax_s.grid(True, which="major", linestyle="-", color=C_GRID, linewidth=0.55, zorder=0)
 ax_s.legend(loc="upper left", frameon=True, facecolor="white", edgecolor=C_GRID, framealpha=0.94,
             fontsize=F_MED, handlelength=1.45, labelspacing=0.24, borderpad=0.32)
-ax_s.text(0.5, -0.27, "(a)", transform=ax_s.transAxes, fontsize=F_LARGE, fontweight="bold",
+ax_s.text(0.5, -0.32, "(a)", transform=ax_s.transAxes, fontsize=F_LARGE, fontweight="bold",
           color=C_BLACK, ha="center", va="top")
 
 # --- Panel (b): Aggregate GeoMean Speedup (physical bar width = 0.147 in) ---
@@ -329,17 +329,17 @@ ax_g.axhline(1.0, color=C_SLATE, linestyle="--", linewidth=0.8, zorder=2)
 ax_g.set_xlim(-0.55, 2.55)
 ax_g.set_xticks(xg)
 ax_g.set_xticklabels(groups, fontsize=F_MED)
-ax_g.set_ylim(0, 15.8)
-ax_g.set_yticks([0, 3, 6, 9, 12, 15])
-ax_g.set_yticklabels(["0", "3×", "6×", "9×", "12×", "15×"])
+ax_g.set_ylim(0, 14.8)
+ax_g.set_yticks([0, 3, 6, 9, 12])
+ax_g.set_yticklabels(["0", "3×", "6×", "9×", "12×"])
 ax_g.set_ylabel("GeoMean Speedup (×)")
 ax_g.grid(axis="y", linestyle="-", color=C_GRID, linewidth=0.55, zorder=0)
 ax_g.legend(loc="upper left", frameon=True, facecolor="white", edgecolor=C_GRID, framealpha=0.94,
-            fontsize=F_MED, handlelength=1.1, labelspacing=0.16, borderpad=0.26)
-ax_g.text(0.5, -0.27, "(b)", transform=ax_g.transAxes, fontsize=F_LARGE, fontweight="bold",
+            fontsize=F_MED, handlelength=1.1, labelspacing=0.14, borderpad=0.22)
+ax_g.text(0.5, -0.32, "(b)", transform=ax_g.transAxes, fontsize=F_LARGE, fontweight="bold",
           color=C_BLACK, ha="center", va="top")
 
-fig2.subplots_adjust(left=0.068, right=0.992, top=0.975, bottom=0.235)
+fig2.subplots_adjust(left=0.068, right=0.992, top=0.975, bottom=0.265)
 fig2.savefig(f"{out_dir}/zcu106_scaling_summary.png", dpi=300, bbox_inches="tight", pad_inches=0.04)
 fig2.savefig(f"{out_dir}/zcu106_scaling_summary.pdf", bbox_inches="tight", pad_inches=0.04)
 plt.close(fig2)
