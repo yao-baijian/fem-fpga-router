@@ -505,7 +505,6 @@ Continuous relaxation over compact candidate path pools breaks the synchronizati
 
 \emph{Scope, Trade-Offs, and Limitations.} \tool{} excels on large, timing-constrained fabrics past 1M connections, trading \expval{$+9.87\%$} mean wirelength overhead vs.\ \rw{} for GPU parallelism, while full end-to-end speedups of \expval{$3.11\times$} vs.\ \viv{}, \expval{$2.66\times$} vs.\ \rw{}, and \expval{$1.33\times$} vs.\ \cufr{} remain bounded by RapidWright Java I/O. Three remaining limitations guide future work: uncalibrated delay models lag commercial physical-RC timing on deep carry chains and Versal TD, motivating \ver{v2026.2} table export; omitted post-route hold-delay insertion leaves Versal V80 hold violations; and dense cross-SLR Laguna contention plus extreme synthetic pin congestion motivate finer wave granularity, LUT pin swapping, and native C++ RRG loading.
 
-\clearpage
 \bibliographystyle{ACM-Reference-Format}
 \bibliography{references}
 
