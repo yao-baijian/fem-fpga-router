@@ -92,11 +92,11 @@ for b, tr in MASTER["tight5"].items():
     t5_rw.append(tr["tight_rw"]["route_design_s"] / tg)
     t5_c8.append(tr["tight_cufr8"]["route_design_s"] / tg)
 
-# STRICT 3-SIZE UNIFIED TYPOGRAPHY + PURE BLACK TEXT
-F_LARGE = 12.0   # (a), (b)
-F_MED   = 9.5    # axis labels, tick labels, legends
-F_SMALL = 7.8    # bar-top values, annotations, callouts
-C_BLACK = "#000000"
+# STRICT 3-SIZE UNIFIED TYPOGRAPHY + SOFT MUTED EDITORIAL PALETTE
+F_LARGE = 10.5   # (a), (b)
+F_MED   = 8.4    # axis labels, tick labels, legends
+F_SMALL = 6.9    # bar-top values, annotations, callouts
+C_BLACK = "#1E293B"
 
 plt.rcParams.update({
     "font.family": "sans-serif",
@@ -108,20 +108,20 @@ plt.rcParams.update({
     "ytick.labelsize": F_MED,
     "axes.spines.top": False,
     "axes.spines.right": False,
-    "axes.edgecolor": "#334155",
-    "axes.linewidth": 0.8,
+    "axes.edgecolor": "#64748B",
+    "axes.linewidth": 0.75,
     "xtick.color": C_BLACK,
     "ytick.color": C_BLACK,
     "axes.labelcolor": C_BLACK,
     "text.color": C_BLACK,
 })
 
-C_PETROL = "#1B4D5C"
-C_TEAL = "#4C8E9A"
-C_AMBER = "#D4822A"
-C_SLATE = "#64748B"
-C_GRID = "#E2E8F0"
-C_TINT = "#F7F9FA"
+C_PETROL = "#5E9E8B"   # Soft Sage-Emerald (vs. Vivado / primary)
+C_TEAL   = "#8CA3BD"   # Soft Dusty Periwinkle (vs. RWRoute)
+C_AMBER  = "#C99395"   # Soft Dusty Rose (vs. CUFR / FEMRoute line)
+C_SLATE  = "#9C89B8"   # Soft Muted Lavender (CUFR scatter)
+C_GRID   = "#EAEFF4"
+C_TINT   = "#F7FAF9"
 
 N = len(ORDER)
 N_MASS = 13
@@ -273,7 +273,7 @@ def plot_sc(times, color, marker, label, use_all=False, lw=1.7, ms=5.0, z=3, ls=
     fits[label] = ys_fit
     ax_s.scatter(cx_m, ty_m, color=color, marker=marker, s=ms**2, alpha=0.90,
                  edgecolor="white", linewidth=0.6, zorder=z + 1,
-                 label=f"{label} ($\\propto C^{{{coef[0]:.2f}}}$)")
+                 label=f"{label} ($n={int(mask.sum())},\\;\\propto C^{{{coef[0]:.2f}}}$)")
     ax_s.plot(xs_fit, ys_fit, color=color, linewidth=lw, linestyle=ls, alpha=0.88, zorder=z)
 
 

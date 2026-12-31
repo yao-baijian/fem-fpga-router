@@ -26,10 +26,10 @@ def gmean(xs):
     return math.exp(sum(math.log(x) for x in xs) / len(xs))
 
 
-F_LARGE = 12.0   # (a), (b)
-F_MED   = 9.5    # axis labels, tick labels, legends
-F_SMALL = 7.8    # bar-top values, annotations
-C_BLACK = "#000000"
+F_LARGE = 10.5   # (a), (b)
+F_MED   = 8.4    # axis labels, tick labels, legends
+F_SMALL = 6.9    # bar-top values, annotations
+C_BLACK = "#1E293B"
 
 plt.rcParams.update({
     "font.family": "sans-serif",
@@ -41,20 +41,20 @@ plt.rcParams.update({
     "ytick.labelsize": F_MED,
     "axes.spines.top": False,
     "axes.spines.right": False,
-    "axes.edgecolor": "#334155",
-    "axes.linewidth": 0.8,
+    "axes.edgecolor": "#64748B",
+    "axes.linewidth": 0.75,
     "xtick.color": C_BLACK,
     "ytick.color": C_BLACK,
     "axes.labelcolor": C_BLACK,
     "text.color": C_BLACK,
 })
 
-C_US = "#7A8D9B"       # VCU108 (UltraScale)
-C_U50 = "#4C8E9A"      # Alveo U50 (US+ 2-SLR)
-C_ZCU = "#1B4D5C"      # ZCU106 (US+ 1-SLR)
-C_V80_TD = "#2B7A5E"   # Alveo V80 (Versal TD)
-C_V80 = "#D4822A"      # Alveo V80 (Versal NTD)
-C_GRID = "#E2E8F0"
+C_US     = "#B0ADA8"   # Soft Warm Taupe (VCU108 UltraScale)
+C_U50    = "#9EB5C9"   # Soft Mist-Blue (Alveo U50 2-SLR)
+C_ZCU    = "#7C8EA6"   # Soft Dusty Slate-Indigo (ZCU106 1-SLR)
+C_V80_TD = "#5E9E8B"   # Soft Sage-Emerald (Alveo V80 Versal TD)
+C_V80    = "#C99395"   # Soft Dusty Rose (Alveo V80 Versal NTD)
+C_GRID   = "#EAEFF4"
 
 CIRCS = ["or1200", "bgm", "rocket4_med", "lstm", "lu32pe"]
 BENCH_SP = []

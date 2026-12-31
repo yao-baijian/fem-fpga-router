@@ -15,24 +15,24 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.patches import FancyBboxPatch, FancyArrowPatch, Circle, Rectangle, Polygon
 
-F_LARGE = 12.0   # bare (a), (b), (c)
-F_MED   = 9.5    # card headers
-F_SMALL = 7.8    # inner annotations
+F_LARGE = 10.5   # bare (a), (b), (c)
+F_MED   = 8.4    # card headers
+F_SMALL = 6.9    # inner annotations
 
-C_BLACK    = "#000000"
-C_MUTED    = "#475569"
-C_SURF     = "#F7F9FA"
-C_LINE     = "#CBD5E1"
-C_GRID     = "#E2E8F0"
+C_BLACK    = "#1E293B"
+C_MUTED    = "#64748B"
+C_SURF     = "#FAFBFD"
+C_LINE     = "#D8E0EA"
+C_GRID     = "#E8EDF3"
 
-C_PETROL   = "#1B4D5C"
-C_TEAL     = "#4C8E9A"
-C_MIST     = "#E6F1F3"
-C_MIST_MID = "#A3C6CE"
+C_PETROL   = "#7C8EA6"   # Soft Dusty Slate-Indigo
+C_TEAL     = "#9BB2C7"   # Soft Mist-Slate
+C_MIST     = "#F1F5F8"   # Pale Cool Wash
+C_MIST_MID = "#C4D3E0"   # Soft Light Slate
 
-C_AMBER    = "#D4822A"
-C_AMBER_L  = "#FDF2E4"
-C_SAGE     = "#2B7A5E"
+C_AMBER    = "#5E9E8B"   # Soft Sage-Emerald (primary highlight)
+C_AMBER_L  = "#ECF5F2"   # Pale Sage Wash
+C_SAGE     = "#C5888A"   # Soft Dusty Rose (accent)
 
 plt.rcParams.update({
     "font.family": "sans-serif",
@@ -77,7 +77,7 @@ panel_frame(0.4, 0.5, 32.0, 29.9, "a")
 
 # Top card: Dynamic Path-Simplex Pools & Annealing
 rbox(1.4, 15.2, 30.0, 14.3, fc="white", ec=C_GRID, lw=0.75, r=0.5, z=1)
-ax.text(16.4, 28.3, "Dynamic Path Pools ($|\\mathcal{P}_c| \\leq K$)",
+ax.text(16.4, 28.3, "Dynamic Path Pools (e.g., $P_1$--$P_4$, $|\\mathcal{P}_c| \\leq K$)",
         fontsize=F_MED, fontweight="bold", color=C_BLACK, ha="center", va="center", zorder=3)
 
 # Left mini-chart: High T (diffuse)
@@ -111,9 +111,9 @@ ax.text(27.5, 21.1, "$S_{i,v}, \\mu_v$", fontsize=F_SMALL, color=C_BLACK, ha="ce
 # Criticality-Temperature Bar at bottom of top card
 n_seg = 36
 bar_x, bar_w = 2.4, 28.0
-c_start = np.array([0.831, 0.510, 0.165])
-c_mid   = np.array([0.298, 0.557, 0.604])
-c_end   = np.array([0.106, 0.302, 0.361])
+c_start = np.array([0.369, 0.620, 0.545])  # Soft Sage-Emerald (#5E9E8B)
+c_mid   = np.array([0.608, 0.698, 0.780])  # Soft Mist-Slate (#9BB2C7)
+c_end   = np.array([0.486, 0.557, 0.651])  # Soft Dusty Slate-Indigo (#7C8EA6)
 for s in range(n_seg):
     t = s / (n_seg - 1)
     rgb = (1 - 2 * t) * c_start + (2 * t) * c_mid if t < 0.5 else (2 - 2 * t) * c_mid + (2 * t - 1) * c_end
@@ -148,7 +148,8 @@ ax.text(8.5, 3.25, "Decode $\\hat{k}_c$ & STA", fontsize=F_SMALL, fontweight="bo
 rbox(15.7, 2.1, 14.4, 1.8, fc=C_MIST, ec=C_PETROL, lw=0.8, r=0.35, z=3)
 ax.text(22.9, 3.0, "$\\mu_v \\uparrow$ & AHS ($\\lambda$ cap)", fontsize=F_SMALL, fontweight="bold", color=C_BLACK, ha="center", va="center", zorder=4)
 
-arrow(16.4, 15.15, 16.4, 14.05, col=C_PETROL, lw=1.15, head=3.8)
+arrow(13.5, 15.15, 13.5, 14.05, col=C_PETROL, lw=1.15, head=3.8)
+arrow(19.3, 14.05, 19.3, 15.15, col=C_TEAL, lw=1.15, head=3.8)
 
 
 # =========================================================================
@@ -205,30 +206,28 @@ ax.text(54.1, 15.35, "Pool Update & Atomic Mean-Field Rebuild",
 arrow(45.5, 18.55, 45.5, 17.35, col=C_PETROL, lw=1.15, head=3.8)
 arrow(65.2, 18.55, 65.2, 17.35, col=C_MUTED, lw=1.1, head=3.8)
 
-# Row 3: 3-Layer Legalization + Push-Aside Polish
+# Row 3: L1 -> L2 Overlap Reduction + Conditional Push-Aside Polish (strict Alg. 1 order!)
 rbox(35.2, 1.4, 18.2, 10.6, fc="white", ec=C_GRID, lw=0.75, r=0.5, z=1)
-ax.text(44.3, 10.8, "3-Layer Legalization", fontsize=F_MED, fontweight="bold", color=C_BLACK, ha="center", va="center")
+ax.text(44.3, 10.8, "L1 (FEM) $\\to$ L2 Polish", fontsize=F_MED, fontweight="bold", color=C_BLACK, ha="center", va="center")
 
 cx_pts = np.linspace(36.6, 51.8, 50)
 cy_pts = 3.75 + 4.95 * np.exp(-0.27 * (cx_pts - 36.6))
 ax.plot([36.6, 52.1], [3.75, 3.75], color=C_BLACK, lw=0.85, zorder=3)
 ax.plot([36.6, 36.6], [3.75, 9.15], color=C_BLACK, lw=0.85, zorder=3)
-ax.plot([46.9, 46.9], [3.75, 9.00], color=C_GRID, lw=0.8, ls=":", zorder=2)
-ax.plot([49.8, 49.8], [3.75, 9.00], color=C_GRID, lw=0.8, ls=":", zorder=2)
+ax.plot([47.4, 47.4], [3.75, 9.00], color=C_GRID, lw=0.8, ls=":", zorder=2)
 
 ax.fill_between(cx_pts, 3.75, cy_pts, color=C_AMBER_L, alpha=0.82, zorder=2)
 ax.plot(cx_pts, cy_pts, color=C_AMBER, lw=2.1, zorder=4)
-ax.scatter([36.8, 46.9, 51.7], [8.55, 4.05, 3.75], color=[C_AMBER, C_PETROL, C_SAGE], s=24, zorder=5)
+ax.scatter([36.8, 47.4, 51.7], [8.55, 4.05, 3.80], color=[C_AMBER, C_PETROL, C_SAGE], s=24, zorder=5)
 ax.text(38.0, 8.55, "High", fontsize=F_SMALL, fontweight="bold", color=C_BLACK, va="center")
-ax.text(46.5, 5.45, "Low", fontsize=F_SMALL, fontweight="bold", color=C_BLACK, ha="center")
-ax.text(51.7, 5.25, "0", fontsize=F_SMALL, fontweight="bold", color=C_BLACK, ha="center")
-ax.text(41.7, 2.35, "L1 (FEM)", fontsize=F_SMALL, color=C_BLACK, ha="center")
-ax.text(48.3, 2.35, "L2", fontsize=F_SMALL, color=C_BLACK, ha="center")
-ax.text(51.2, 2.35, "L3", fontsize=F_SMALL, fontweight="bold", color=C_BLACK, ha="center")
+ax.text(47.4, 5.45, "Low", fontsize=F_SMALL, fontweight="bold", color=C_BLACK, ha="center")
+ax.text(51.4, 5.25, "$\\approx 0$", fontsize=F_SMALL, fontweight="bold", color=C_BLACK, ha="center")
+ax.text(42.0, 2.35, "L1 (FEM)", fontsize=F_SMALL, color=C_BLACK, ha="center")
+ax.text(49.7, 2.35, "L2 (opt.)", fontsize=F_SMALL, fontweight="bold", color=C_BLACK, ha="center")
 
-# Push-Aside Polish
+# Push-Aside Polish (runs after L2, BEFORE L3 import!)
 rbox(54.8, 1.4, 18.2, 10.6, fc="white", ec=C_GRID, lw=0.75, r=0.5, z=1)
-ax.text(63.9, 10.8, "Push-Aside Polish", fontsize=F_MED, fontweight="bold", color=C_BLACK, ha="center", va="center")
+ax.text(63.9, 10.8, "Push-Aside (Cond.)", fontsize=F_MED, fontweight="bold", color=C_BLACK, ha="center", va="center")
 
 ax.text(58.8, 8.65, "Before", fontsize=F_SMALL, color=C_BLACK, ha="center")
 ax.plot([55.9, 61.8], [5.95, 5.95], color=C_TEAL, lw=2.0, zorder=3)
@@ -244,7 +243,7 @@ ax.plot([65.6, 66.8, 66.8, 70.8, 70.8, 72.0], [5.00, 5.00, 3.85, 3.85, 5.00, 5.0
 ax.scatter([65.6, 72.0], [6.40, 6.40], color=C_AMBER, s=14, zorder=5)
 ax.scatter([65.6, 72.0], [5.00, 5.00], color=C_TEAL, s=14, zorder=5)
 
-ax.text(63.9, 2.35, "Atomic swap", fontsize=F_SMALL, color=C_BLACK, ha="center")
+ax.text(63.9, 2.35, "Atomic swap $\\to$ L3", fontsize=F_SMALL, color=C_BLACK, ha="center")
 
 arrow(44.3, 13.35, 44.3, 12.05, col=C_PETROL, lw=1.15, head=3.8)
 arrow(53.5, 6.7, 54.7, 6.7, col=C_MUTED, lw=1.1, head=3.6)
@@ -294,11 +293,11 @@ for idx, (dxp, dyp) in enumerate(dag_pts):
                         edgecolor="white", lw=0.55, zorder=4))
 ax.text(92.4, 15.5, "Timing DAG", fontsize=F_SMALL, color=C_BLACK, ha="center", va="center", zorder=4)
 
-# FEM2 Bridge
+# FEM2 Bridge (L3: Import, PIP Trees & Residual Repair)
 arrow(87.7, 13.85, 87.7, 12.25, col=C_PETROL, lw=1.2, head=3.8)
 rbox(76.8, 8.2, 21.8, 3.95, fc=C_MIST, ec=C_PETROL, lw=0.85, r=0.45, z=2)
-ax.text(87.7, 10.85, "FEM2 Bridge", fontsize=F_MED, fontweight="bold", color=C_BLACK, ha="center", va="center")
-ax.text(87.7, 9.15, "start.dcp $\\leftrightarrow$ GPU", fontsize=F_SMALL, color=C_BLACK, ha="center", va="center")
+ax.text(87.7, 10.85, "L3: FEM2 Bridge", fontsize=F_MED, fontweight="bold", color=C_BLACK, ha="center", va="center")
+ax.text(87.7, 9.15, "PIP trees & repair $\\to$ .dcp", fontsize=F_SMALL, color=C_BLACK, ha="center", va="center")
 
 # Bottom AMD Vivado Card (authentic black vector arrow mark)
 arrow(87.7, 8.15, 87.7, 6.65, col=C_PETROL, lw=1.2, head=3.8)
@@ -325,11 +324,11 @@ ax.add_patch(amd_tr)
 ax.add_patch(amd_bl)
 
 ax.text(83.2, 4.75, "AMD Vivado", fontsize=F_MED, fontweight="bold", color=C_BLACK, ha="left", va="center")
-ax.text(83.2, 3.00, "Signoff & STA", fontsize=F_SMALL, color=C_BLACK, ha="left", va="center")
+ax.text(83.2, 3.00, "Route Check & STA", fontsize=F_SMALL, color=C_BLACK, ha="left", va="center")
 
-# Inter-panel pipeline arrows
+# Inter-panel pipeline arrows (Panel (b) Push-Aside feeds L3 in Panel (c))
 arrow(32.55, 15.5, 34.05, 15.5, col=C_PETROL, lw=1.7, head=5.0)
-arrow(74.15, 15.5, 75.65, 15.5, col=C_PETROL, lw=1.7, head=5.0)
+arrow(73.1, 6.7, 76.6, 10.1, col=C_PETROL, lw=1.6, head=4.8)
 
 out_dir = "/home/byao/Desktop/fem_rev/fem-fpga-router/docs/figures"
 os.makedirs(out_dir, exist_ok=True)

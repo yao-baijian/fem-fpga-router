@@ -109,8 +109,9 @@ struct Params {
     int noPolish = 0;     // ablation: skip L2 C++ polish and push-aside timing polish
     int useT15 = 0;       // v17: enable Tier-1.5 large-budget GPU warp kernel (0 = default off)
     int t15MaxPop = 32000;// v17: Tier-1.5 GPU pop budget before CPU Tier-2 fallback
-    int exactGrad = 0;    // P1 ablation: exact O(1) 2-scalar chain-rule gradient h_cv[lambda*(S_v-q_iv)+mu_v]
+    int exactGrad = 0;    // P1 ablation: 1=exact h_cv+add mu, 3=exact h_cv+mult (1+mu), 4=surrogate sigma_cv+add mu
     int quadLoss = 0;     // P1 ablation: hinge-quadratic (S_v - 1)_+^2 instead of exact pairwise Phi_pair
+    const char* dumpPreCrit = nullptr; // S6 paired ablation: dump Layer-2 snapshot before Push-Aside polish
     int poolK = 6;        // P1 ablation: dynamic path-simplex pool cap K in [1..POOL_MAX]
     int noHUS = 0;        // P1 ablation: disable deep-timing HUS caps
     int critPolMaxOver = 16; // v17: push-aside overlap gate (default 16)
@@ -499,12 +500,12 @@ __device__ __forceinline__ float price_node_dev(
     float sBase = 1.0f;
     if (sq <= 1e-7f) {
         // 95%+ hot path: ZERO hash table probes!
-        nodeCost = (dg.gradMode == 1) ? (base * wBase + dg.mu[v]) : (base * hist * wBase);
+        nodeCost = (dg.gradMode == 1 || dg.gradMode == 4) ? (base * wBase + dg.mu[v]) : (base * hist * wBase);
     } else if (shareW < 0.0f) {
         // Ablation --noShare=1: ignore net-level deduplication and intra-net sharing discount
         nodeCost = base * hist * (wBase + effCong * sq);
-    } else if (dg.gradMode == 1) {
-        // P1 Ablation --exactGrad=1: exact O(1) singularity-free chain-rule partial h_cv * [lambda*(S_v-q_iv) + mu_v]
+    } else if (dg.gradMode == 1 || dg.gradMode == 3) {
+        // P1/S6 Ablation: exact O(1) singularity-free chain-rule factor h_cv (1=additive mu, 3=multiplicative 1+mu)
         float qiv, Siv, Liv; int32_t zc;
         lookup_net_node_full(dg, netId, v, qiv, Siv, Liv, zc);
         float o = fmaxf(0.0f, sq - qiv);
@@ -519,7 +520,9 @@ __device__ __forceinline__ float price_node_dev(
             h_cv = 0.0f;
         }
         sBase = h_cv;
-        nodeCost = base * wBase + base * h_cv * (effCong * o + dg.mu[v] * wBase);
+        nodeCost = (dg.gradMode == 3)
+            ? (base * hist * (wBase * h_cv + effCong * h_cv * o))
+            : (base * wBase + base * h_cv * (effCong * o + dg.mu[v] * wBase));
     } else {
         float qiv, Siv;
         lookup_net_node(dg, netId, v, qiv, Siv);
@@ -529,7 +532,9 @@ __device__ __forceinline__ float price_node_dev(
             float sOther = Siv - xcv;
             if (sOther > 1e-6f) sBase = 1.0f / (1.0f + shareW * sOther);
         }
-        nodeCost = base * hist * (wBase * sBase + effCong * sBase * o);
+        nodeCost = (dg.gradMode == 4)
+            ? (base * wBase * sBase + base * sBase * (effCong * o + dg.mu[v] * wBase))
+            : (base * hist * (wBase * sBase + effCong * sBase * o));
     }
     if (applyBias) {
         float dist = fabsf((float)dg.endX[v] - netXC) + fabsf((float)dg.endY[v] - netYC);
@@ -1948,6 +1953,7 @@ int main(int argc, char** argv) {
         parseI("--t15MaxPop=", par.t15MaxPop);
         parseI("--exactGrad=", par.exactGrad);
         parseI("--quadLoss=", par.quadLoss);
+        if (strncmp(argv[i], "--dumpPreCrit=", 14) == 0) par.dumpPreCrit = argv[i] + 14;
         parseI("--poolK=", par.poolK);
         parseI("--noHUS=", par.noHUS);
         parseI("--critPolMaxOver=", par.critPolMaxOver);
@@ -2040,7 +2046,7 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMalloc(&dg.htActiveList, htCap * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&dg.htActiveCount, sizeof(int32_t)));
     CUDA_CHECK(cudaMemset(dg.htEp, 0, htCap * sizeof(int32_t)));
-    dg.gradMode = par.exactGrad ? 1 : (par.quadLoss ? 2 : 0);
+    dg.gradMode = (par.exactGrad > 0) ? par.exactGrad : (par.quadLoss ? 2 : 0);
 
     // Tier-1 GPU Per-Warp A* Workspace (~670 MB VRAM; 98.5%+ connections finish here at 160k A*/s!)
     int32_t *t1WKey, *t1WSeq, *t1WPrev, *t1HSlot, *t1WarpSeq, *d_gNext;
@@ -2861,6 +2867,25 @@ int main(int argc, char** argv) {
         printf("GPU_POLISH fem_over=%d final_over=%d polished_conns=%d fem_kept=%.4f%% cpd=%.0f polish_s=%.2f total_solve_s=%.2f\n",
                femOver, curOver, polCnt, 100.0 * (P.C - polCnt) / std::max(1, P.C), cpd,
                now_s() - tp0, now_s() - tSolve0);
+    }
+
+    // Optional paired-ablation snapshot of exact Layer-2 routes before Push-Aside polish
+    if (par.dumpPreCrit && par.dumpPreCrit[0]) {
+        FILE* fpre = fopen(par.dumpPreCrit, "wb");
+        if (fpre) {
+            std::vector<int32_t> rOff(P.C + 1, 0), rNodes;
+            rNodes.reserve((size_t)P.C * 20);
+            for (int c = 0; c < P.C; c++) {
+                rOff[c] = (int32_t)rNodes.size();
+                rNodes.insert(rNodes.end(), finalPaths[c].begin(), finalPaths[c].end());
+            }
+            rOff[P.C] = (int32_t)rNodes.size();
+            int32_t rmagic = 0x52544531, L = (int32_t)rNodes.size();
+            fwrite(&rmagic, 4, 1, fpre); fwrite(&P.C, 4, 1, fpre); fwrite(&L, 4, 1, fpre);
+            fwrite(rOff.data(), 4, P.C + 1, fpre); fwrite(rNodes.data(), 4, L, fpre);
+            fclose(fpre);
+            printf("WROTE_PRE_CRIT %s (C=%d L=%d)\n", par.dumpPreCrit, P.C, L);
+        }
     }
 
     // Post-Legalization Transactional Critical-Path Push-Aside Timing Polish (v16b)
