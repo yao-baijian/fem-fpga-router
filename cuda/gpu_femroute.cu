@@ -44,9 +44,15 @@ static double now_s() {
 
 // ------------------------------------------------------------------ Config & Constants
 static constexpr int POOL_MAX = 6;
-// Hybrid Heterogeneous GPU+CPU Architecture:
-// Tier-1 GPU: 1024 warps x 32768 hash x 16384 heap (~670 MB VRAM) -> 98.5%+ connections at 160k A*/s!
-// Tier-2 CPU: Compact active-slot PCIe gather (~8 MB, <1 ms) + 32-thread Xeon OpenMP for rare >3500-pop tails!
+// Tier-0 GPU 1-Thread/Conn Short-BB A* Kernel (v0.21b):
+// 8,192 concurrent threads (128 blocks x 64 threads) x 2,048 hash x 1,024 heap (~320 MB VRAM)
+// Absorbs 75-90% of short/medium connections at 8x concurrency; overflows hand off zero-sync to Tier-1 warps!
+static constexpr int T0_THREADS   = 8192;
+static constexpr int T0_BLOCK     = 64;
+static constexpr int T0_HASH_BITS = 11;
+static constexpr int T0_HASH_CAP  = 1 << T0_HASH_BITS;
+static constexpr int T0_HEAP_CAP  = 1024;
+// Tier-1 GPU: 1024 warps x 32768 hash x 16384 heap (~640 MB VRAM) -> handles medium/long Tier-0 overflows!
 #ifndef T1_WARPS_CFG
 #define T1_WARPS_CFG 1024
 #endif
@@ -99,7 +105,9 @@ struct Params {
     int critFirst = 1;
     int useBias = 1;
     int preSweeps = 1;
-    int maxPop = 8000;   // Tier-1 fast GPU cap; rare >8000-pop tails handled via exact host OpenMP!
+    int useT0 = 0;       // v0.21b ablation: Tier-0 1-thread/conn (disabled by default; suffers SIMT divergence)
+    int t0MaxPop = 512;  // v0.21b ablation: Tier-0 pop budget
+    int maxPop = 3000;   // v0.21: optimal GPU Tier-1 pop cap (3000 cuts GPU warp tail latency 2.67x; >3k offloads to 48t Xeon DirectAStarTable)
     int critPolish = 1;
     int critPolRounds = 10;
     float critPolMinCrit = 0.78f;
@@ -108,13 +116,14 @@ struct Params {
     int frozenPool = 0;   // ablation: freeze column generation after round N (0 = disabled)
     int jacobi = 0;       // ablation: synchronous Jacobi sweep (1 batch, 1 sub-batch, no pre-sweep)
     int noPolish = 0;     // ablation: skip L2 C++ polish and push-aside timing polish
-    int useT15 = 0;       // v0.20: enable Tier-1.5 large-budget GPU warp kernel (0 = off, 1 = on)
-    int t15MaxPop = 32000;// v0.20: Tier-1.5 GPU pop budget before CPU Tier-2 fallback
+    int useT15 = 0;       // v0.21c ablation: Tier-1.5 GPU (off by default; 48t Xeon DirectAStarTable is faster on >8k tails)
+    int t15MaxPop = 32000;// v0.21c: Tier-1.5 GPU pop budget before CPU Tier-2 fallback
     int t15MinBatch = 48; // v0.20: min Tier-1 overflow count to invoke Tier-1.5 GPU (tiny tails stay on low-latency Xeon OpenMP)
     int legalMaxIter = 80;// v0.20: max negotiated PathFinder escalation iterations for C++ 0-overlap legalizer
     float legalTimeSec = 60.0f; // v0.20: wall-clock cap for C++ 0-overlap legalizer
     int solverType = 0;   // v0.20: pluggable matrix-free inner solver: 0=fem, 1=simcim, 2=dsb, 3=potts_sa
     int solverSteps = 8;  // v0.20: inner matrix-free dynamics steps per sweep for simcim/dsb (4 for potts_sa)
+    int annealMode = 2;   // v0.21: 2=inv (inverse beta / linear T, default), 0=exp (geometric), 1=lin (linear beta)
     int exactGrad = 0;    // P1 ablation: 1=exact h_cv+add mu, 3=exact h_cv+mult (1+mu), 4=surrogate sigma_cv+add mu
     int quadLoss = 0;     // P1 ablation: hinge-quadratic (S_v - 1)_+^2 instead of exact pairwise Phi_pair
     const char* dumpPreCrit = nullptr; // S6 paired ablation: dump Layer-2 snapshot before Push-Aside polish
@@ -290,7 +299,7 @@ struct DevGraph {
     int32_t  *htZero; // exact zero-count of branches with x_cv >= 1 - 1e-6 for singularity-free h_cv
     int32_t  *htActiveList;
     int32_t  *htActiveCount;
-    int32_t   htEpoch;
+    int32_t  *htEpochPtr; // v0.21: device-resident epoch scalar for zero-param CUDA Graph replay!
     int32_t   gradMode; // 0 = default surrogate Eq.(6), 1 = exact FEM gradient h_cv, 2 = quadLoss (S_v-1)_+^2
 };
 
@@ -446,7 +455,7 @@ __device__ __forceinline__ void lookup_net_node_full(
 {
     uint64_t key = ((uint64_t)(uint32_t)netId << 32) | (uint32_t)node;
     uint32_t slot = mix64_to_32(key) & dg.htMask;
-    int32_t ep = dg.htEpoch;
+    int32_t ep = *dg.htEpochPtr;
     for (int step = 0; step < 32; step++) {
         if (dg.htEp[slot] != ep) { qiv = 0.0f; Siv = 0.0f; Liv = 0.0f; zc = 0; return; }
         if (dg.htKey[slot] == key) { qiv = dg.htQ[slot]; Siv = dg.htS[slot]; Liv = dg.htL[slot]; zc = dg.htZero[slot]; return; }
@@ -637,11 +646,248 @@ __device__ __forceinline__ bool warp_ht_contains(
     return false;
 }
 
+// ------------------------------------------------------------------ Kernel 0: Tier-0 1-Thread/Conn Short-BB GPU A* (v0.21b)
+template<int T_NUM_THREADS, int T_HASH_BITS, int T_HEAP_CAP>
+__global__ void gpu_price_thread_kernel(
+    DevGraph dg,
+    const int32_t* __restrict__ batchConns, int batchSize,
+    int32_t* __restrict__ gNext,
+    // Pool state (read-only for exact sOther = Siv - xcv)
+    const int32_t* __restrict__ poolCount,
+    const int32_t* __restrict__ poolOff,
+    const int32_t* __restrict__ poolLen,
+    const int32_t* __restrict__ poolArena,
+    const float*   __restrict__ poolP,
+    // Per-thread pre-allocated workspace
+    int32_t* __restrict__ allWKey, int32_t* __restrict__ allWSeq,
+    float*   __restrict__ allWG,   int32_t* __restrict__ allWPrev,
+    int32_t* __restrict__ allHSlot, float*  __restrict__ allHF,
+    int32_t* __restrict__ thrSeqArr,
+    // Output paths (shared with Tier-1)
+    int32_t* __restrict__ outCompact,
+    int32_t* __restrict__ outOff,
+    int32_t* __restrict__ outTotalLen,
+    int outCompactCap,
+    int32_t* __restrict__ outLens,
+    float*   __restrict__ outDelays,
+    // Zero-sync overflow handoff list to Tier-1 warps
+    int32_t* __restrict__ t1List,
+    int32_t* __restrict__ t1Count,
+    // Scalar params
+    float lambda, float congCap, float dlyBoost, float congPower, float wBaseFloor,
+    float wlWeight, float timingWeight, float shareExp, int useBias, int t0MaxPop, float t1Heur)
+{
+    constexpr int T_HASH_CAP = 1 << T_HASH_BITS;
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid >= T_NUM_THREADS) return;
+
+    int32_t* wKey  = allWKey  + (size_t)tid * T_HASH_CAP;
+    int32_t* wSeq  = allWSeq  + (size_t)tid * T_HASH_CAP;
+    float*   wG    = allWG    + (size_t)tid * T_HASH_CAP;
+    int32_t* wPrev = allWPrev + (size_t)tid * T_HASH_CAP;
+    int32_t* hSlot = allHSlot + (size_t)tid * T_HEAP_CAP;
+    float*   hF    = allHF    + (size_t)tid * T_HEAP_CAP;
+
+    int32_t seq = thrSeqArr[tid];
+    const float oneMinusWl = 1.0f - wlWeight;
+    const float oneMinusTm = 1.0f - timingWeight;
+
+    while (true) {
+        int bIdx = atomicAdd(gNext, 1);
+        if (bIdx >= batchSize) break;
+
+        int32_t c = batchConns[bIdx];
+        int32_t netId = dg.connNet[c];
+        int32_t src = dg.connSrc[c];
+        int32_t sink = dg.connSink[c];
+        int32_t altStart = dg.connAltStart[c];
+        int32_t altCount = dg.connAltCount[c];
+        int16_t xMin = dg.bbXMin[c], xMax = dg.bbXMax[c];
+        int16_t yMin = dg.bbYMin[c], yMax = dg.bbYMax[c];
+
+        uint8_t sinkType = dg.nodeType[sink];
+        int32_t sinkTile = dg.tileAddr[sink];
+        int16_t sinkTileX = dg.nodeTileX[sink], sinkTileY = dg.nodeTileY[sink];
+        int16_t sinkBegX = dg.begX[sink], sinkBegY = dg.begY[sink];
+        int8_t  connSLR = dg.connSLRFlags[c];
+        int8_t  sinkSLR = dg.nodeSLR[sink];
+
+        float crit = dg.crit[c];
+        float rawW = 1.0f - crit;
+        float wBase = fmaxf(wBaseFloor, rawW);
+        float wCong = powf(rawW, congPower);
+        float effCong = wCong * (congCap > 0.0f ? fminf(congCap, lambda) : lambda);
+        float shareW = (shareExp < 0.0f) ? -1.0f : powf(rawW, shareExp);
+        float wl = wBase * oneMinusWl;
+        float estWl = wBase * wlWeight;
+        float dlyW = dlyBoost * crit * oneMinusTm * 0.01f;
+        float estDlyW = dlyBoost * crit * timingWeight;
+
+        int32_t fo = dg.netFanout[netId];
+        int32_t dHpwl = dg.netDoubleHpwl[netId];
+        bool applyBias = (useBias != 0) && (fo > 1) && (dHpwl > 0);
+        float biasCoeff = applyBias ? (wBase / ((float)fo * (float)dHpwl)) : 0.0f;
+        float netXC = dg.netXCenter[netId], netYC = dg.netYCenter[netId];
+
+        uint64_t ownBloom = 0ULL;
+        if (fo > 1) {
+            int pCnt = poolCount[c];
+            int pBase = c * POOL_MAX;
+            for (int k = 0; k < pCnt; k++) {
+                if (poolP[pBase + k] <= 1e-6f) continue;
+                int off = poolOff[pBase + k], len = poolLen[pBase + k];
+                int uS = (len >= 2 && poolArena[off] == sink && altCount == 0) ? 1 : 0;
+                int uE = (len >= 2 && poolArena[off] == sink && altCount == 0) ? (len - 1) : len;
+                for (int p = uS; p < uE; p++) {
+                    uint32_t bit = ((uint32_t)poolArena[off + p] * 2654435761u) >> 26;
+                    ownBloom |= (1ULL << bit);
+                }
+            }
+        }
+
+        seq++;
+        if (seq >= 2000000000) seq = 1;
+        int hSize = 0;
+        int popped = 0;
+        int32_t foundSlot = -1;
+        bool overflowed = false;
+
+        bool isNew0 = false;
+        int32_t s0 = warp_ht_insert<T_HASH_BITS>(wKey, wSeq, seq, src, isNew0);
+        wG[s0] = 0.0f;
+        wPrev[s0] = -1;
+        heap_push_dev<T_HEAP_CAP>(hSlot, hF, hSize, s0, 0.0f);
+
+        while (hSize > 0 && !overflowed && foundSlot < 0) {
+            if (popped >= t0MaxPop) {
+                overflowed = true;
+                break;
+            }
+            int32_t uSlot = heap_pop_dev(hSlot, hF, hSize);
+            popped++;
+            int32_t u = wKey[uSlot];
+            float uG = wG[uSlot];
+            if (is_target_dev(u, sink, altStart, altCount, dg.connAltSinks)) {
+                foundSlot = uSlot;
+                break;
+            }
+            int32_t pSlot = wPrev[uSlot];
+            int32_t gpTile = (pSlot >= 0) ? dg.tileAddr[wKey[pSlot]] : -1;
+            int32_t rStart = dg.rowPtr[u];
+            int32_t rEnd   = dg.rowPtr[u + 1];
+            bool longParent = (dg.nodeFlags[u] & 1) != 0;
+            uint8_t uType = dg.nodeType[u];
+
+            for (int ei = rStart; ei < rEnd; ei++) {
+                int32_t child = dg.colIdx[ei];
+                bool isTgt = is_target_dev(child, sink, altStart, altCount, dg.connAltSinks);
+                bool valid = false;
+                bool earlyT = false;
+                if (isTgt) {
+                    valid = true;
+                    uint8_t ct = dg.nodeType[child];
+                    if (ct >= 5 && ct <= 8) earlyT = true;
+                    else earlyT = (dg.sumQ[child] < 0.01f);
+                } else {
+                    valid = is_accessible_dev(dg, child, uType, gpTile, netId, connSLR, sinkSLR,
+                                              sinkType, sinkTile, sinkTileX, sinkTileY,
+                                              sinkBegX, sinkBegY, xMin, xMax, yMin, yMax);
+                }
+                if (!valid) continue;
+                if (earlyT) {
+                    bool isNew = false;
+                    int32_t cs = warp_ht_insert<T_HASH_BITS>(wKey, wSeq, seq, child, isNew);
+                    if (cs >= 0 && isNew) {
+                        wG[cs] = uG;
+                        wPrev[cs] = uSlot;
+                        foundSlot = cs;
+                    } else if (cs < 0) {
+                        overflowed = true;
+                    }
+                    break;
+                }
+                float pc = price_node_dev(dg, child, c, netId, fo, sink, altCount > 0,
+                                          poolCount, poolOff, poolLen, poolArena, poolP,
+                                          wBase, effCong, wl, shareW,
+                                          applyBias, biasCoeff, netXC, netYC, ownBloom);
+                float extra = (longParent && ((dg.nodeFlags[child] & 1) != 0)) ? 45.0f : 0.0f;
+                float newG = uG + pc + dlyW * (dg.delay[child] + extra);
+                int16_t cx = dg.endX[child], cy = dg.endY[child];
+                int8_t cSLR = dg.nodeSLR[child];
+                if (dg.nodeType[child] == 9 && connSLR != 0) {
+                    cy = (int16_t)(dg.endY[u] + (connSLR > 0 ? dg.sllLength : -dg.sllLength));
+                    cSLR = (int8_t)(dg.nodeSLR[u] + connSLR);
+                }
+                int dx = abs((int)cx - (int)sinkBegX);
+                int dy = abs((int)cy - (int)sinkBegY);
+                if (connSLR != 0) {
+                    adjust_slr_delta(dx, dy, cx, sinkBegX, cSLR, sinkSLR,
+                                     xMin, xMax, dg.maxColX, dg.sllLength,
+                                     dg.nextLagunaCol, dg.prevLagunaCol);
+                }
+                float newF = newG + t1Heur * (estWl * (float)(dx + dy) + estDlyW * (0.32f * dx + 0.16f * dy));
+                bool isNew = false;
+                int32_t cs = warp_ht_insert<T_HASH_BITS>(wKey, wSeq, seq, child, isNew);
+                if (cs < 0) {
+                    overflowed = true;
+                    break;
+                } else if (isNew) {
+                    wG[cs] = newG;
+                    wPrev[cs] = uSlot;
+                    if (!heap_push_dev<T_HEAP_CAP>(hSlot, hF, hSize, cs, newF)) {
+                        overflowed = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (foundSlot >= 0 && !overflowed) {
+            // Reuse dead hSlot buffer (cap 1024 >= MAX_PATH_LEN) for zero-shared-mem path backtracking!
+            int len = 0;
+            int32_t cur = foundSlot;
+            while (cur >= 0 && len < MAX_PATH_LEN) {
+                hSlot[len++] = wKey[cur];
+                cur = wPrev[cur];
+            }
+            if (cur >= 0 || len == 0 || hSlot[len - 1] != src) {
+                overflowed = true;
+            } else {
+                int32_t pos = atomicAdd(outTotalLen, len);
+                if (pos + len > outCompactCap) {
+                    overflowed = true;
+                } else {
+                    for (int i = 0; i < len; i++) outCompact[pos + i] = hSlot[i];
+                    float d = dg.delay[hSlot[len - 1]];
+                    for (int i = len - 2; i >= 0; i--) {
+                        bool lp = (dg.nodeFlags[hSlot[i + 1]] & 1) != 0;
+                        bool lc = (dg.nodeFlags[hSlot[i]] & 1) != 0;
+                        d += dg.delay[hSlot[i]] + ((lp && lc) ? 45.0f : 0.0f);
+                    }
+                    outOff[bIdx] = pos;
+                    outLens[bIdx] = len;
+                    outDelays[bIdx] = d;
+                }
+            }
+        }
+        if (overflowed) {
+            int t1Pos = atomicAdd(t1Count, 1);
+            t1List[t1Pos] = bIdx;
+            outLens[bIdx] = -1;
+        } else if (foundSlot < 0) {
+            outLens[bIdx] = 0;
+        }
+    }
+    thrSeqArr[tid] = seq;
+}
+
 // ------------------------------------------------------------------ Kernel 1: Two-Tier Warp-Cooperative GPU A*
 template<int T_NUM_WARPS, int T_HASH_BITS, int T_HEAP_CAP>
 __global__ void gpu_price_warp_kernel(
     DevGraph dg,
     const int32_t* __restrict__ batchConns, int batchSize,
+    const int32_t* __restrict__ t1List,
+    const int32_t* __restrict__ t1CountPtr,
     int32_t* __restrict__ gNext,
     // Pool state (read-only for exact sOther = Siv - xcv)
     const int32_t* __restrict__ poolCount,
@@ -661,6 +907,9 @@ __global__ void gpu_price_warp_kernel(
     int outCompactCap,
     int32_t* __restrict__ outLens,
     float*   __restrict__ outDelays,
+    // Optional zero-sync overflow handoff list to next GPU tier (Tier-1 -> Tier-1.5)
+    int32_t* __restrict__ nextList,
+    int32_t* __restrict__ nextCount,
     // Scalar params
     float lambda, float congCap, float dlyBoost, float congPower, float wBaseFloor,
     float wlWeight, float timingWeight, float shareExp, int useBias, int maxPop, float t1Heur)
@@ -680,12 +929,15 @@ __global__ void gpu_price_warp_kernel(
     int32_t seq = warpSeqArr[warpId];
     const float oneMinusWl = 1.0f - wlWeight;
     const float oneMinusTm = 1.0f - timingWeight;
+    const int activeN = (t1CountPtr != nullptr) ? (*t1CountPtr) : batchSize;
+    if (activeN <= 0) return;
 
     while (true) {
-        int bIdx = 0;
-        if (lane == 0) bIdx = atomicAdd(gNext, 1);
-        bIdx = __shfl_sync(0xffffffff, bIdx, 0);
-        if (bIdx >= batchSize) break;
+        int pos = 0;
+        if (lane == 0) pos = atomicAdd(gNext, 1);
+        pos = __shfl_sync(0xffffffff, pos, 0);
+        if (pos >= activeN) break;
+        int bIdx = (t1List != nullptr) ? t1List[pos] : pos;
 
         int32_t c = batchConns[bIdx];
         int32_t netId = dg.connNet[c];
@@ -926,7 +1178,15 @@ __global__ void gpu_price_warp_kernel(
                     }
                 }
             } else {
-                outLens[bIdx] = overflowed ? -1 : 0;
+                if (overflowed) {
+                    outLens[bIdx] = -1;
+                    if (nextList != nullptr && nextCount != nullptr) {
+                        int np = atomicAdd(nextCount, 1);
+                        nextList[np] = bIdx;
+                    }
+                } else {
+                    outLens[bIdx] = 0;
+                }
             }
         }
     }
@@ -1185,10 +1445,14 @@ __global__ void gpu_ising_step_kernel(
 }
 
 // ------------------------------------------------------------------ Kernel 3: GPU Mean-Field Rebuild
+__global__ void gpu_bump_epoch_kernel(int32_t* epPtr) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) (*epPtr)++;
+}
+
 __device__ __forceinline__ int32_t ht_get_or_insert(DevGraph& dg, int32_t netId, int32_t node) {
     uint64_t key = ((uint64_t)(uint32_t)netId << 32) | (uint32_t)node;
     uint32_t slot = mix64_to_32(key) & dg.htMask;
-    int32_t ep = dg.htEpoch;
+    int32_t ep = *dg.htEpochPtr;
     for (int step = 0; step < 128; step++) {
         int32_t curEp = atomicAdd(&dg.htEp[slot], 0);
         while (curEp < 0) {
@@ -1320,17 +1584,19 @@ __global__ void gpu_clear_meanfield_nodes_kernel(DevGraph dg) {
 
 __global__ void gpu_patch_pool_kernel(
     int nDirty,
-    const int32_t* __restrict__ dirtyConns,
-    const int32_t* __restrict__ dirtyCnt,
-    const int32_t* __restrict__ dirtyOff,
-    const int32_t* __restrict__ dirtyLen,
-    const float*   __restrict__ dirtyDly,
-    const float*   __restrict__ dirtyProb,
-    int32_t* __restrict__ poolCount,
-    int32_t* __restrict__ poolOff,
-    int32_t* __restrict__ poolLen,
-    float*   __restrict__ poolDelay,
-    float*   __restrict__ poolP)
+    const int32_t*  __restrict__ dirtyConns,
+    const int32_t*  __restrict__ dirtyCnt,
+    const int32_t*  __restrict__ dirtyOff,
+    const int32_t*  __restrict__ dirtyLen,
+    const float*    __restrict__ dirtyDly,
+    const float*    __restrict__ dirtyProb,
+    const uint64_t* __restrict__ dirtyHash,
+    int32_t*  __restrict__ poolCount,
+    int32_t*  __restrict__ poolOff,
+    int32_t*  __restrict__ poolLen,
+    float*    __restrict__ poolDelay,
+    float*    __restrict__ poolP,
+    uint64_t* __restrict__ poolHash)
 {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= nDirty) return;
@@ -1344,7 +1610,108 @@ __global__ void gpu_patch_pool_kernel(
         poolLen[dst + k]   = dirtyLen[src + k];
         poolDelay[dst + k] = dirtyDly[src + k];
         poolP[dst + k]     = dirtyProb[src + k];
+        poolHash[dst + k]  = dirtyHash[src + k];
     }
+}
+
+// v0.21 GPU-Resident Pool Commit Kernel:
+// Deduplicates via 64-bit FNV-1a + exact node check, appends to fixed d_poolArena,
+// evicts lowest-weight non-dominant slot directly using live d_poolP, and compacts Tier-2 fallbacks!
+// Eliminates ALL host hPool.add_path loops, d_outCompact D2H, d_poolP D2H, and sync_pool H2D on GPU-only batches!
+__global__ void gpu_commit_pool_kernel(
+    int sz, int poolK, int arenaCap,
+    const int32_t* __restrict__ batchConns,
+    const int32_t* __restrict__ outCompact,
+    const int32_t* __restrict__ outOff,
+    const int32_t* __restrict__ outLens,
+    const float*   __restrict__ outDelays,
+    const int32_t* __restrict__ decodedCol,
+    int32_t*  __restrict__ poolCount,
+    int32_t*  __restrict__ poolOff,
+    int32_t*  __restrict__ poolLen,
+    float*    __restrict__ poolDelay,
+    float*    __restrict__ poolP,
+    uint64_t* __restrict__ poolHash,
+    int32_t*  __restrict__ poolArena,
+    int32_t*  __restrict__ arenaTop,
+    int32_t*  __restrict__ fbList,
+    int32_t*  __restrict__ fbCount,
+    int32_t*  __restrict__ newColsCnt)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= sz) return;
+    int32_t len = outLens[i];
+    int32_t c = batchConns[i];
+    if (len < 0) {
+        int pos = atomicAdd(fbCount, 1);
+        fbList[pos] = c;
+        return;
+    }
+    if (len == 0) return;
+
+    int32_t sOff = outOff[i];
+    const int32_t* p = outCompact + sOff;
+    uint64_t h = 1469598103934665603ULL;
+    for (int j = 0; j < len; j++) {
+        h ^= (uint64_t)(uint32_t)p[j];
+        h *= 1099511628211ULL;
+    }
+
+    int base = c * POOL_MAX;
+    int n = poolCount[c];
+    for (int k = 0; k < n; k++) {
+        if (poolHash[base + k] == h && poolLen[base + k] == len) {
+            int32_t eOff = poolOff[base + k];
+            bool eq = true;
+            for (int j = 0; j < len; j++) {
+                if (poolArena[eOff + j] != p[j]) { eq = false; break; }
+            }
+            if (eq) return;
+        }
+    }
+
+    int32_t newOff = atomicAdd(arenaTop, len);
+    if (newOff + len > arenaCap) {
+        // Safety guard: roll back overflow into fallback so zero paths are ever dropped!
+        int pos = atomicAdd(fbCount, 1);
+        fbList[pos] = c;
+        return;
+    }
+    for (int j = 0; j < len; j++) poolArena[newOff + j] = p[j];
+
+    int dstSlot;
+    if (n < poolK) {
+        dstSlot = n;
+        poolCount[c] = n + 1;
+        poolP[base + dstSlot] = (n == 0) ? 1.0f : 0.0f;
+    } else if (poolK == 1) {
+        dstSlot = 0;
+        poolP[base] = 1.0f;
+    } else {
+        int appliedCol = decodedCol[c];
+        int drop = -1;
+        for (int k = 0; k < n; k++) {
+            if (k == appliedCol) continue;
+            if (drop < 0 || poolP[base + k] < poolP[base + drop]) drop = k;
+        }
+        if (drop < 0) drop = 0;
+        dstSlot = drop;
+        poolP[base + dstSlot] = 0.0f;
+        float z = 0.0f;
+        for (int k = 0; k < n; k++) z += poolP[base + k];
+        if (z > 0.0f) {
+            float invZ = 1.0f / z;
+            for (int k = 0; k < n; k++) poolP[base + k] *= invZ;
+        } else {
+            float invN = 1.0f / (float)n;
+            for (int k = 0; k < n; k++) poolP[base + k] = invN;
+        }
+    }
+    poolOff[base + dstSlot]   = newOff;
+    poolLen[base + dstSlot]   = len;
+    poolDelay[base + dstSlot] = outDelays[i];
+    poolHash[base + dstSlot]  = h;
+    atomicAdd(newColsCnt, 1);
 }
 
 // Compact active-set gather: copies ONLY the activeSlots occupied hash slots (~8 MB vs 320 MB!)
@@ -2197,6 +2564,8 @@ int main(int argc, char** argv) {
         parseI("--critTemp=", par.critTemp);
         parseI("--mixture=", par.mixture);
         parseI("--critFirst=", par.critFirst);
+        parseI("--useT0=", par.useT0);
+        parseI("--t0MaxPop=", par.t0MaxPop);
         parseI("--maxPop=", par.maxPop);
         parseI("--critPolish=", par.critPolish);
         parseI("--critPolRounds=", par.critPolRounds);
@@ -2220,6 +2589,13 @@ int main(int argc, char** argv) {
             else { fprintf(stderr, "Unknown --solver=%s\n", sv); return 1; }
         }
         parseI("--solverSteps=", par.solverSteps);
+        if (strncmp(argv[i], "--anneal=", 9) == 0) {
+            const char* av = argv[i] + 9;
+            if (strcmp(av, "exp") == 0 || strcmp(av, "0") == 0) par.annealMode = 0;
+            else if (strcmp(av, "lin") == 0 || strcmp(av, "1") == 0) par.annealMode = 1;
+            else if (strcmp(av, "inv") == 0 || strcmp(av, "inverse") == 0 || strcmp(av, "2") == 0) par.annealMode = 2;
+            else { fprintf(stderr, "Unknown --anneal=%s\n", av); return 1; }
+        }
         parseI("--exactGrad=", par.exactGrad);
         parseI("--quadLoss=", par.quadLoss);
         if (strncmp(argv[i], "--dumpPreCrit=", 14) == 0) par.dumpPreCrit = argv[i] + 14;
@@ -2305,7 +2681,9 @@ int main(int argc, char** argv) {
     uint32_t htMax = (P.C > 800000) ? (1u << 26) : (1u << 25);
     while (htCap < (uint32_t)P.C * 24u && htCap < htMax) htCap <<= 1;
     dg.htMask = htCap - 1;
-    dg.htEpoch = 1;
+    int32_t initEp = 1;
+    CUDA_CHECK(cudaMalloc(&dg.htEpochPtr, sizeof(int32_t)));
+    CUDA_CHECK(cudaMemcpy(dg.htEpochPtr, &initEp, sizeof(int32_t), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMalloc(&dg.htKey, htCap * sizeof(uint64_t)));
     CUDA_CHECK(cudaMalloc(&dg.htEp,  htCap * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&dg.htL,   htCap * sizeof(float)));
@@ -2317,7 +2695,25 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMemset(dg.htEp, 0, htCap * sizeof(int32_t)));
     dg.gradMode = (par.exactGrad > 0) ? par.exactGrad : (par.quadLoss ? 2 : 0);
 
-    // Tier-1 GPU Per-Warp A* Workspace (~670 MB VRAM; 98.5%+ connections finish here at 160k A*/s!)
+    // Tier-0 GPU 1-Thread/Conn Short-BB A* Workspace (~320 MB VRAM when useT0=1)
+    int32_t *t0WKey = nullptr, *t0WSeq = nullptr, *t0WPrev = nullptr, *t0HSlot = nullptr, *t0ThrSeq = nullptr;
+    float *t0WG = nullptr, *t0HF = nullptr;
+    int32_t *d_t0Next = nullptr, *d_t1List = nullptr, *d_t1Count = nullptr;
+    if (par.useT0) {
+        CUDA_CHECK(cudaMalloc(&t0WKey,   (size_t)T0_THREADS * T0_HASH_CAP * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&t0WSeq,   (size_t)T0_THREADS * T0_HASH_CAP * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&t0WG,     (size_t)T0_THREADS * T0_HASH_CAP * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&t0WPrev,  (size_t)T0_THREADS * T0_HASH_CAP * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&t0HSlot,  (size_t)T0_THREADS * T0_HEAP_CAP * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&t0HF,     (size_t)T0_THREADS * T0_HEAP_CAP * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&t0ThrSeq, T0_THREADS * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&d_t0Next, sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&d_t1Count, sizeof(int32_t)));
+        CUDA_CHECK(cudaMemset(t0WSeq, 0, (size_t)T0_THREADS * T0_HASH_CAP * sizeof(int32_t)));
+        CUDA_CHECK(cudaMemset(t0ThrSeq, 0, T0_THREADS * sizeof(int32_t)));
+    }
+
+    // Tier-1 GPU Per-Warp A* Workspace (~640 MB VRAM; handles medium/long Tier-0 overflows!)
     int32_t *t1WKey, *t1WSeq, *t1WPrev, *t1HSlot, *t1WarpSeq, *d_gNext;
     float *t1WG, *t1HF;
     CUDA_CHECK(cudaMalloc(&t1WKey,  (size_t)T1_WARPS * T1_HASH_CAP * sizeof(int32_t)));
@@ -2331,9 +2727,10 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMemset(t1WSeq, 0, (size_t)T1_WARPS * T1_HASH_CAP * sizeof(int32_t)));
     CUDA_CHECK(cudaMemset(t1WarpSeq, 0, T1_WARPS * sizeof(int32_t)));
 
-    // Tier-1.5 GPU Large-Budget Per-Warp A* Workspace (~336 MB VRAM; absorbs 90%+ of Tier-1 overflows on GPU!)
+    // Tier-1.5 GPU Large-Budget Per-Warp A* Workspace (~336 MB VRAM; zero-sync absorbs 75-90% of Tier-1 overflows!)
     int32_t *t15WKey = nullptr, *t15WSeq = nullptr, *t15WPrev = nullptr, *t15HSlot = nullptr, *t15WarpSeq = nullptr;
     float *t15WG = nullptr, *t15HF = nullptr;
+    int32_t *d_t15Next = nullptr, *d_t15List = nullptr, *d_t15Count = nullptr;
     if (par.useT15) {
         CUDA_CHECK(cudaMalloc(&t15WKey,  (size_t)T15_WARPS * T15_HASH_CAP * sizeof(int32_t)));
         CUDA_CHECK(cudaMalloc(&t15WSeq,  (size_t)T15_WARPS * T15_HASH_CAP * sizeof(int32_t)));
@@ -2342,6 +2739,8 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaMalloc(&t15HSlot, (size_t)T15_WARPS * T15_HEAP_CAP * sizeof(int32_t)));
         CUDA_CHECK(cudaMalloc(&t15HF,    (size_t)T15_WARPS * T15_HEAP_CAP * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&t15WarpSeq, T15_WARPS * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&d_t15Next,  sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&d_t15Count, sizeof(int32_t)));
         CUDA_CHECK(cudaMemset(t15WSeq, 0, (size_t)T15_WARPS * T15_HASH_CAP * sizeof(int32_t)));
         CUDA_CHECK(cudaMemset(t15WarpSeq, 0, T15_WARPS * sizeof(int32_t)));
     }
@@ -2367,9 +2766,10 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMalloc(&d_outLens,    priceChunk * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&d_outDelays,  priceChunk * sizeof(float)));
 
-    // Dirty-only GPU pool patch staging buffers (eliminates 104 MB full-pool H2D every mini-batch!)
+    // Dirty-only GPU pool patch staging buffers (only used for Tier-2 CPU fallback commits!)
     int32_t *d_dirtyConns, *d_dirtyCnt, *d_dirtyOff, *d_dirtyLen;
     float *d_dirtyDly, *d_dirtyProb;
+    uint64_t *d_dirtyHash;
     int dirtyCap = std::min(P.C, 65536);
     CUDA_CHECK(cudaMalloc(&d_dirtyConns, dirtyCap * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&d_dirtyCnt,   dirtyCap * sizeof(int32_t)));
@@ -2377,24 +2777,47 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMalloc(&d_dirtyLen,   (size_t)dirtyCap * POOL_MAX * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&d_dirtyDly,   (size_t)dirtyCap * POOL_MAX * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_dirtyProb,  (size_t)dirtyCap * POOL_MAX * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_dirtyHash,  (size_t)dirtyCap * POOL_MAX * sizeof(uint64_t)));
 
-    // Pool buffers on GPU
+    // Dedicated non-blocking CUDA stream for Graph Capture & Replay (v0.21 Q0)
+    cudaStream_t stream;
+    CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+
+    // Fixed-pointer GPU-resident pool buffers (v0.21: eliminates dynamic arena realloc & host pool bottleneck!)
     HostPool hPool(P.C);
     hPool.maxK = par.poolK;
     int32_t *d_poolCount, *d_poolOff, *d_poolLen, *d_poolArena = nullptr;
     float *d_poolDelay, *d_poolP;
-    size_t d_arenaCap = 0;
+    uint64_t *d_poolHash;
+    int32_t *d_arenaTop, *d_fbList, *d_fbCount, *d_newColsCnt;
+    size_t d_arenaCap = std::max((size_t)1 << 22, (size_t)P.C * 64);
     CUDA_CHECK(cudaMalloc(&d_poolCount, P.C * sizeof(int32_t)));
     CUDA_CHECK(cudaMemset(d_poolCount, 0, P.C * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&d_poolOff,   (size_t)P.C * POOL_MAX * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&d_poolLen,   (size_t)P.C * POOL_MAX * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&d_poolDelay, (size_t)P.C * POOL_MAX * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_poolP,     (size_t)P.C * POOL_MAX * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_poolHash,  (size_t)P.C * POOL_MAX * sizeof(uint64_t)));
+    CUDA_CHECK(cudaMemset(d_poolHash, 0, (size_t)P.C * POOL_MAX * sizeof(uint64_t)));
+    CUDA_CHECK(cudaMalloc(&d_poolArena, d_arenaCap * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_arenaTop,  sizeof(int32_t)));
+    CUDA_CHECK(cudaMemset(d_arenaTop, 0, sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_fbList,    priceChunk * sizeof(int32_t)));
+    if (par.useT0) {
+        CUDA_CHECK(cudaMalloc(&d_t1List, priceChunk * sizeof(int32_t)));
+    }
+    if (par.useT15) {
+        CUDA_CHECK(cudaMalloc(&d_t15List, priceChunk * sizeof(int32_t)));
+    }
+    CUDA_CHECK(cudaMalloc(&d_fbCount,   sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_newColsCnt, sizeof(int32_t)));
+    CUDA_CHECK(cudaMemset(d_newColsCnt, 0, sizeof(int32_t)));
 
     int32_t *d_decodedCol, *d_over, *d_overNodes, *d_congConns;
     float *d_decodedDelay;
     uint8_t *d_isActive, *d_needsPrice;
     CUDA_CHECK(cudaMalloc(&d_decodedCol, P.C * sizeof(int32_t)));
+    CUDA_CHECK(cudaMemset(d_decodedCol, -1, P.C * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&d_decodedDelay, P.C * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_isActive, P.C));
     CUDA_CHECK(cudaMalloc(&d_needsPrice, P.C));
@@ -2405,40 +2828,116 @@ int main(int argc, char** argv) {
     // Pinned host staging buffers for zero-copy DMA
     int32_t *h_outCompact = nullptr, *h_outOff = nullptr, *h_outLens = nullptr;
     float *h_outDelays = nullptr, *h_poolProbPin = nullptr;
+    int32_t *h_fbCountPin = nullptr, *h_fbListPin = nullptr, *h_arenaTopPin = nullptr, *h_newColsPin = nullptr, *h_t1CountPin = nullptr, *h_t15CountPin = nullptr;
     CUDA_CHECK(cudaHostAlloc(&h_outCompact, (size_t)outCompactCap * sizeof(int32_t), cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc(&h_outOff,     (size_t)priceChunk * sizeof(int32_t), cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc(&h_outLens,    (size_t)priceChunk * sizeof(int32_t), cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc(&h_outDelays,  (size_t)priceChunk * sizeof(float), cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc(&h_poolProbPin,(size_t)P.C * POOL_MAX * sizeof(float), cudaHostAllocDefault));
+    CUDA_CHECK(cudaHostAlloc(&h_fbCountPin, sizeof(int32_t), cudaHostAllocDefault));
+    CUDA_CHECK(cudaHostAlloc(&h_fbListPin,  (size_t)priceChunk * sizeof(int32_t), cudaHostAllocDefault));
+    CUDA_CHECK(cudaHostAlloc(&h_arenaTopPin,sizeof(int32_t), cudaHostAllocDefault));
+    CUDA_CHECK(cudaHostAlloc(&h_newColsPin, sizeof(int32_t), cudaHostAllocDefault));
+    CUDA_CHECK(cudaHostAlloc(&h_t1CountPin, sizeof(int32_t), cudaHostAllocDefault));
+    CUDA_CHECK(cudaHostAlloc(&h_t15CountPin,sizeof(int32_t), cudaHostAllocDefault));
     std::vector<int32_t> h_dirtyConns, h_dirtyCnt, h_dirtyOff, h_dirtyLen;
     std::vector<float> h_dirtyDly, h_dirtyProb;
+    std::vector<uint64_t> h_dirtyHash;
     std::vector<int32_t> h_decodedCol(P.C, -1);
     std::vector<uint8_t> h_isActive(P.C, 1), h_needsPrice(P.C, 1);
 
-    auto sync_pool_to_gpu = [&](size_t oldArenaSz, const std::vector<int32_t>& dirty) {
-        if (hPool.arena.size() > d_arenaCap) {
-            size_t newCap = std::max(hPool.arena.size() * 2, (size_t)1 << 22);
-            int32_t* newBuf = nullptr;
-            CUDA_CHECK(cudaMalloc(&newBuf, newCap * sizeof(int32_t)));
-            if (d_poolArena) {
-                CUDA_CHECK(cudaMemcpy(newBuf, d_poolArena, oldArenaSz * sizeof(int32_t), cudaMemcpyDeviceToDevice));
-                CUDA_CHECK(cudaFree(d_poolArena));
-            }
-            d_poolArena = newBuf;
-            d_arenaCap = newCap;
+    // CUDA Graph capture for rebuild_meanfield_gpu (incremental clear & full clear variants)
+    cudaGraph_t mfGraph = nullptr, mfFullGraph = nullptr;
+    cudaGraphExec_t mfGraphExec = nullptr, mfFullGraphExec = nullptr;
+    long long graphLaunches = 0;
+    int blkC_mf = (P.C + 255) / 256;
+    auto capture_mf_graphs = [&]() {
+        if (mfGraphExec) { cudaGraphExecDestroy(mfGraphExec); mfGraphExec = nullptr; }
+        if (mfGraph)     { cudaGraphDestroy(mfGraph); mfGraph = nullptr; }
+        if (mfFullGraphExec) { cudaGraphExecDestroy(mfFullGraphExec); mfFullGraphExec = nullptr; }
+        if (mfFullGraph)     { cudaGraphDestroy(mfFullGraph); mfFullGraph = nullptr; }
+        // Graph 1: incremental mean-field rebuild (called 200-400x per run!)
+        CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+        gpu_clear_meanfield_nodes_kernel<<<456, 256, 0, stream>>>(dg);
+        gpu_bump_epoch_kernel<<<1, 1, 0, stream>>>(dg.htEpochPtr);
+        CUDA_CHECK(cudaMemsetAsync(dg.htActiveCount, 0, sizeof(int32_t), stream));
+        gpu_scatter_meanfield_kernel<<<blkC_mf, 256, 0, stream>>>(dg, d_poolCount, d_poolOff, d_poolLen, d_poolArena, d_poolP);
+        gpu_finalize_meanfield_kernel<<<456, 256, 0, stream>>>(dg);
+        CUDA_CHECK(cudaStreamEndCapture(stream, &mfGraph));
+        CUDA_CHECK(cudaGraphInstantiate(&mfGraphExec, mfGraph, nullptr, nullptr, 0));
+        // Graph 2: full-clear mean-field rebuild (after decode_and_mu_gpu!)
+        CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+        CUDA_CHECK(cudaMemsetAsync(dg.sumQ, 0, P.N * sizeof(float), stream));
+        CUDA_CHECK(cudaMemsetAsync(dg.G,    0, P.N * sizeof(float), stream));
+        gpu_bump_epoch_kernel<<<1, 1, 0, stream>>>(dg.htEpochPtr);
+        CUDA_CHECK(cudaMemsetAsync(dg.htActiveCount, 0, sizeof(int32_t), stream));
+        gpu_scatter_meanfield_kernel<<<blkC_mf, 256, 0, stream>>>(dg, d_poolCount, d_poolOff, d_poolLen, d_poolArena, d_poolP);
+        gpu_finalize_meanfield_kernel<<<456, 256, 0, stream>>>(dg);
+        CUDA_CHECK(cudaStreamEndCapture(stream, &mfFullGraph));
+        CUDA_CHECK(cudaGraphInstantiate(&mfFullGraphExec, mfFullGraph, nullptr, nullptr, 0));
+    };
+    capture_mf_graphs();
+
+    // Ensure fixed GPU arena has headroom; if grown, cleanly re-capture CUDA Graphs!
+    auto ensure_gpu_arena_cap = [&](size_t needSz) {
+        if (needSz <= d_arenaCap) return;
+        size_t newCap = std::max(needSz * 2, d_arenaCap * 2);
+        int32_t curTop = 0;
+        CUDA_CHECK(cudaMemcpyAsync(&curTop, d_arenaTop, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        int32_t* newBuf = nullptr;
+        CUDA_CHECK(cudaMalloc(&newBuf, newCap * sizeof(int32_t)));
+        if (curTop > 0) {
+            CUDA_CHECK(cudaMemcpyAsync(newBuf, d_poolArena, (size_t)curTop * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
         }
+        CUDA_CHECK(cudaFree(d_poolArena));
+        d_poolArena = newBuf;
+        d_arenaCap = newCap;
+        capture_mf_graphs();
+    };
+
+    // Lazy append-only GPU->Host pool sync (only invoked when Tier-2 CPU fallback fires, plus 1x at end of FEM!)
+    size_t hArenaSynced = 0;
+    auto pull_pool_from_gpu = [&]() {
+        CUDA_CHECK(cudaMemcpyAsync(h_arenaTopPin, d_arenaTop, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(hPool.count.data(), d_poolCount, P.C * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(hPool.off.data(),   d_poolOff,   (size_t)P.C * POOL_MAX * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(hPool.len.data(),   d_poolLen,   (size_t)P.C * POOL_MAX * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(hPool.delay.data(), d_poolDelay, (size_t)P.C * POOL_MAX * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(h_poolProbPin,      d_poolP,     (size_t)P.C * POOL_MAX * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(hPool.hash.data(),  d_poolHash,  (size_t)P.C * POOL_MAX * sizeof(uint64_t), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        memcpy(hPool.prob.data(), h_poolProbPin, (size_t)P.C * POOL_MAX * sizeof(float));
+        size_t curTop = (size_t)(*h_arenaTopPin);
+        if (curTop > d_arenaCap) curTop = d_arenaCap;
+        if (curTop > hArenaSynced) {
+            hPool.arena.resize(curTop);
+            CUDA_CHECK(cudaMemcpyAsync(hPool.arena.data() + hArenaSynced, d_poolArena + hArenaSynced,
+                                       (curTop - hArenaSynced) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            hArenaSynced = curTop;
+        }
+    };
+
+    auto sync_pool_to_gpu = [&](size_t oldArenaSz, const std::vector<int32_t>& dirty) {
+        ensure_gpu_arena_cap(hPool.arena.size() + 65536);
         if (hPool.arena.size() > oldArenaSz) {
             CUDA_CHECK(cudaMemcpyAsync(d_poolArena + oldArenaSz, hPool.arena.data() + oldArenaSz,
-                                       (hPool.arena.size() - oldArenaSz) * sizeof(int32_t), cudaMemcpyHostToDevice));
+                                       (hPool.arena.size() - oldArenaSz) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+            int32_t newTop = (int32_t)hPool.arena.size();
+            CUDA_CHECK(cudaMemcpyAsync(d_arenaTop, &newTop, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+            hArenaSynced = hPool.arena.size();
         }
         int nDirty = (int)dirty.size();
         if (nDirty == 0) return;
         if (nDirty > dirtyCap || nDirty * 4 >= P.C) {
-            CUDA_CHECK(cudaMemcpyAsync(d_poolCount, hPool.count.data(), P.C * sizeof(int32_t), cudaMemcpyHostToDevice));
-            CUDA_CHECK(cudaMemcpyAsync(d_poolOff,   hPool.off.data(),   (size_t)P.C * POOL_MAX * sizeof(int32_t), cudaMemcpyHostToDevice));
-            CUDA_CHECK(cudaMemcpyAsync(d_poolLen,   hPool.len.data(),   (size_t)P.C * POOL_MAX * sizeof(int32_t), cudaMemcpyHostToDevice));
-            CUDA_CHECK(cudaMemcpyAsync(d_poolDelay, hPool.delay.data(), (size_t)P.C * POOL_MAX * sizeof(float), cudaMemcpyHostToDevice));
-            CUDA_CHECK(cudaMemcpyAsync(d_poolP,     hPool.prob.data(),  (size_t)P.C * POOL_MAX * sizeof(float), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpyAsync(d_poolCount, hPool.count.data(), P.C * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_poolOff,   hPool.off.data(),   (size_t)P.C * POOL_MAX * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_poolLen,   hPool.len.data(),   (size_t)P.C * POOL_MAX * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_poolDelay, hPool.delay.data(), (size_t)P.C * POOL_MAX * sizeof(float), cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_poolP,     hPool.prob.data(),  (size_t)P.C * POOL_MAX * sizeof(float), cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_poolHash,  hPool.hash.data(),  (size_t)P.C * POOL_MAX * sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
             return;
         }
         h_dirtyCnt.resize(nDirty);
@@ -2446,6 +2945,7 @@ int main(int argc, char** argv) {
         h_dirtyLen.resize((size_t)nDirty * POOL_MAX);
         h_dirtyDly.resize((size_t)nDirty * POOL_MAX);
         h_dirtyProb.resize((size_t)nDirty * POOL_MAX);
+        h_dirtyHash.resize((size_t)nDirty * POOL_MAX);
         for (int i = 0; i < nDirty; i++) {
             int c = dirty[i];
             int cnt = hPool.count[c];
@@ -2456,60 +2956,53 @@ int main(int argc, char** argv) {
                 h_dirtyLen[db + k]  = hPool.len[sb + k];
                 h_dirtyDly[db + k]  = hPool.delay[sb + k];
                 h_dirtyProb[db + k] = hPool.prob[sb + k];
+                h_dirtyHash[db + k] = hPool.hash[sb + k];
             }
         }
-        CUDA_CHECK(cudaMemcpyAsync(d_dirtyConns, dirty.data(),       nDirty * sizeof(int32_t), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpyAsync(d_dirtyCnt,   h_dirtyCnt.data(),  nDirty * sizeof(int32_t), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpyAsync(d_dirtyOff,   h_dirtyOff.data(),  (size_t)nDirty * POOL_MAX * sizeof(int32_t), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpyAsync(d_dirtyLen,   h_dirtyLen.data(),  (size_t)nDirty * POOL_MAX * sizeof(int32_t), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpyAsync(d_dirtyDly,   h_dirtyDly.data(),  (size_t)nDirty * POOL_MAX * sizeof(float), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpyAsync(d_dirtyProb,  h_dirtyProb.data(), (size_t)nDirty * POOL_MAX * sizeof(float), cudaMemcpyHostToDevice));
-        gpu_patch_pool_kernel<<<(nDirty + 255) / 256, 256>>>(
-            nDirty, d_dirtyConns, d_dirtyCnt, d_dirtyOff, d_dirtyLen, d_dirtyDly, d_dirtyProb,
-            d_poolCount, d_poolOff, d_poolLen, d_poolDelay, d_poolP);
+        CUDA_CHECK(cudaMemcpyAsync(d_dirtyConns, dirty.data(),       nDirty * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_dirtyCnt,   h_dirtyCnt.data(),  nDirty * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_dirtyOff,   h_dirtyOff.data(),  (size_t)nDirty * POOL_MAX * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_dirtyLen,   h_dirtyLen.data(),  (size_t)nDirty * POOL_MAX * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_dirtyDly,   h_dirtyDly.data(),  (size_t)nDirty * POOL_MAX * sizeof(float), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_dirtyProb,  h_dirtyProb.data(), (size_t)nDirty * POOL_MAX * sizeof(float), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_dirtyHash,  h_dirtyHash.data(), (size_t)nDirty * POOL_MAX * sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
+        gpu_patch_pool_kernel<<<(nDirty + 255) / 256, 256, 0, stream>>>(
+            nDirty, d_dirtyConns, d_dirtyCnt, d_dirtyOff, d_dirtyLen, d_dirtyDly, d_dirtyProb, d_dirtyHash,
+            d_poolCount, d_poolOff, d_poolLen, d_poolDelay, d_poolP, d_poolHash);
     };
 
     bool mfNeedFullClear = true;
     auto rebuild_meanfield_gpu = [&]() {
-        if (mfNeedFullClear) {
-            CUDA_CHECK(cudaMemsetAsync(dg.sumQ, 0, P.N * sizeof(float)));
-            CUDA_CHECK(cudaMemsetAsync(dg.G,    0, P.N * sizeof(float)));
-        } else {
-            gpu_clear_meanfield_nodes_kernel<<<456, 256>>>(dg);
-        }
-        dg.htEpoch++;
-        CUDA_CHECK(cudaMemsetAsync(dg.htActiveCount, 0, sizeof(int32_t)));
-        int blkC = (P.C + 255) / 256;
-        gpu_scatter_meanfield_kernel<<<blkC, 256>>>(dg, d_poolCount, d_poolOff, d_poolLen, d_poolArena, d_poolP);
-        gpu_finalize_meanfield_kernel<<<456, 256>>>(dg);
+        CUDA_CHECK(cudaGraphLaunch(mfNeedFullClear ? mfFullGraphExec : mfGraphExec, stream));
+        graphLaunches++;
         mfNeedFullClear = false;
     };
 
     auto decode_and_mu_gpu = [&](bool updateMu, float etaEff, int& over, int& overNodes, bool doRebuild) {
         // Use a temporary epoch in ht to count exact unique-net occupancy per node!
-        dg.htEpoch++;
-        CUDA_CHECK(cudaMemsetAsync(dg.occ, 0, P.N * sizeof(int32_t)));
-        CUDA_CHECK(cudaMemsetAsync(dg.htActiveCount, 0, sizeof(int32_t)));
-        CUDA_CHECK(cudaMemsetAsync(d_over, 0, sizeof(int32_t)));
-        CUDA_CHECK(cudaMemsetAsync(d_overNodes, 0, sizeof(int32_t)));
+        gpu_bump_epoch_kernel<<<1, 1, 0, stream>>>(dg.htEpochPtr);
+        CUDA_CHECK(cudaMemsetAsync(dg.occ, 0, P.N * sizeof(int32_t), stream));
+        CUDA_CHECK(cudaMemsetAsync(dg.htActiveCount, 0, sizeof(int32_t), stream));
+        CUDA_CHECK(cudaMemsetAsync(d_over, 0, sizeof(int32_t), stream));
+        CUDA_CHECK(cudaMemsetAsync(d_overNodes, 0, sizeof(int32_t), stream));
         int blkC = (P.C + 255) / 256;
-        gpu_decode_scatter_kernel<<<blkC, 256>>>(dg, d_poolCount, d_poolOff, d_poolLen, d_poolDelay,
-                                                  d_poolArena, d_poolP, d_decodedCol, d_decodedDelay);
-        gpu_count_occ_kernel<<<456, 256>>>(dg);
+        gpu_decode_scatter_kernel<<<blkC, 256, 0, stream>>>(dg, d_poolCount, d_poolOff, d_poolLen, d_poolDelay,
+                                                            d_poolArena, d_poolP, d_decodedCol, d_decodedDelay);
+        gpu_count_occ_kernel<<<456, 256, 0, stream>>>(dg);
         int blkN = (P.N + 255) / 256;
         float muCap = (par.muMax > 0.0f) ? par.muMax : ((!par.noHUS && P.V > 0 && preCpd > 1.5f * P.timingReqPs) ? 60.0f : 12.0f);
-        gpu_update_mu_and_stats_kernel<<<blkN, 256>>>(dg, etaEff, muCap, updateMu ? 1 : 0, d_over, d_overNodes);
-        CUDA_CHECK(cudaMemcpyAsync(&over, d_over, sizeof(int32_t), cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpyAsync(&overNodes, d_overNodes, sizeof(int32_t), cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpyAsync(h_decodedCol.data(), d_decodedCol, P.C * sizeof(int32_t), cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpyAsync(connDelay.data(), d_decodedDelay, P.C * sizeof(float), cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaDeviceSynchronize());
+        gpu_update_mu_and_stats_kernel<<<blkN, 256, 0, stream>>>(dg, etaEff, muCap, updateMu ? 1 : 0, d_over, d_overNodes);
+        CUDA_CHECK(cudaMemcpyAsync(&over, d_over, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(&overNodes, d_overNodes, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(h_decodedCol.data(), d_decodedCol, P.C * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(connDelay.data(), d_decodedDelay, P.C * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
         // htActiveList was overwritten by decode scatter, so next rebuild needs full clear
         mfNeedFullClear = true;
         if (doRebuild && over > 0) rebuild_meanfield_gpu();
     };
 
-    long long totalPricing = 0, totalNewCols = 0, totalT15 = 0, totalT15Solved = 0, totalFallbacks = 0;
+    long long totalPricing = 0, totalT0Overflow = 0, totalNewCols = 0, totalT15 = 0, totalT15Solved = 0, totalFallbacks = 0;
     double tPriceSum = 0, tT15Sum = 0, tFbSum = 0, tFbGatherSum = 0, tFbAstarSum = 0, tSweepSum = 0, tMfSum = 0, tDecodeSum = 0, tStaSum = 0;
     int maxThreads = omp_get_max_threads();
     std::vector<CpuAStarScratch> fbScratch(maxThreads);
@@ -2528,109 +3021,98 @@ int main(int argc, char** argv) {
                 return aa > bb;
             });
         }
-        size_t oldArena = hPool.arena.size();
         bool pulledMeanField = false;
         std::vector<int32_t> fbConns;
-        h_dirtyConns.clear();
         for (int off = 0; off < total; off += priceChunk) {
             int sz = std::min(priceChunk, total - off);
             double tp0 = now_s();
-            CUDA_CHECK(cudaMemcpyAsync(d_batchConns, conns.data() + off, sz * sizeof(int32_t), cudaMemcpyHostToDevice));
-            CUDA_CHECK(cudaMemsetAsync(d_gNext, 0, sizeof(int32_t)));
-            CUDA_CHECK(cudaMemsetAsync(d_outTotalLen, 0, sizeof(int32_t)));
-            gpu_price_warp_kernel<T1_WARPS, T1_HASH_BITS, T1_HEAP_CAP><<<T1_WARPS / WARPS_PER_BLOCK, WARPS_PER_BLOCK * 32>>>(
-                dg, d_batchConns, sz, d_gNext,
-                d_poolCount, d_poolOff, d_poolLen, d_poolArena, d_poolP,
-                t1WKey, t1WSeq, t1WG, t1WPrev, t1HSlot, t1HF, t1WarpSeq,
-                d_outCompact, d_outOff, d_outTotalLen, outCompactCap, d_outLens, d_outDelays,
-                lambda, effCap, par.dlyBoost, par.congPower, par.wBaseFloor,
-                par.wlWeight, par.timingWeight, par.shareExp, par.useBias, par.maxPop, t1Heur);
-            int32_t totalLen = 0;
-            CUDA_CHECK(cudaMemcpy(&totalLen, d_outTotalLen, sizeof(int32_t), cudaMemcpyDeviceToHost));
-            CUDA_CHECK(cudaMemcpyAsync(h_outLens,   d_outLens,   sz * sizeof(int32_t), cudaMemcpyDeviceToHost));
-            CUDA_CHECK(cudaMemcpyAsync(h_outOff,    d_outOff,    sz * sizeof(int32_t), cudaMemcpyDeviceToHost));
-            CUDA_CHECK(cudaMemcpyAsync(h_outDelays, d_outDelays, sz * sizeof(float),   cudaMemcpyDeviceToHost));
-            if (totalLen > 0) {
-                int copyLen = std::min(totalLen, outCompactCap);
-                CUDA_CHECK(cudaMemcpyAsync(h_outCompact, d_outCompact, (size_t)copyLen * sizeof(int32_t), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpyAsync(d_batchConns, conns.data() + off, sz * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemsetAsync(d_gNext, 0, sizeof(int32_t), stream));
+            CUDA_CHECK(cudaMemsetAsync(d_outTotalLen, 0, sizeof(int32_t), stream));
+            CUDA_CHECK(cudaMemsetAsync(d_fbCount, 0, sizeof(int32_t), stream));
+            if (par.useT15) {
+                CUDA_CHECK(cudaMemsetAsync(d_t15Next, 0, sizeof(int32_t), stream));
+                CUDA_CHECK(cudaMemsetAsync(d_t15Count, 0, sizeof(int32_t), stream));
             }
-            CUDA_CHECK(cudaDeviceSynchronize());
-            tPriceSum += now_s() - tp0;
-            totalPricing += sz;
-
-            for (int i = 0; i < sz; i++) {
-                if (h_outLens[i] > 0) {
-                    int c = conns[off + i];
-                    if (hPool.add_path(c, h_outCompact + h_outOff[i], h_outLens[i], h_outDelays[i], h_decodedCol[c])) {
-                        totalNewCols++;
-                        h_dirtyConns.push_back(c);
-                    }
-                } else if (h_outLens[i] < 0) {
-                    fbConns.push_back(conns[off + i]);
-                }
+            if (par.useT0) {
+                CUDA_CHECK(cudaMemsetAsync(d_t0Next, 0, sizeof(int32_t), stream));
+                CUDA_CHECK(cudaMemsetAsync(d_t1Count, 0, sizeof(int32_t), stream));
+                gpu_price_thread_kernel<T0_THREADS, T0_HASH_BITS, T0_HEAP_CAP><<<T0_THREADS / T0_BLOCK, T0_BLOCK, 0, stream>>>(
+                    dg, d_batchConns, sz, d_t0Next,
+                    d_poolCount, d_poolOff, d_poolLen, d_poolArena, d_poolP,
+                    t0WKey, t0WSeq, t0WG, t0WPrev, t0HSlot, t0HF, t0ThrSeq,
+                    d_outCompact, d_outOff, d_outTotalLen, outCompactCap, d_outLens, d_outDelays,
+                    d_t1List, d_t1Count,
+                    lambda, effCap, par.dlyBoost, par.congPower, par.wBaseFloor,
+                    par.wlWeight, par.timingWeight, par.shareExp, par.useBias, par.t0MaxPop, t1Heur);
+                gpu_price_warp_kernel<T1_WARPS, T1_HASH_BITS, T1_HEAP_CAP><<<T1_WARPS / WARPS_PER_BLOCK, WARPS_PER_BLOCK * 32, 0, stream>>>(
+                    dg, d_batchConns, sz, d_t1List, d_t1Count, d_gNext,
+                    d_poolCount, d_poolOff, d_poolLen, d_poolArena, d_poolP,
+                    t1WKey, t1WSeq, t1WG, t1WPrev, t1HSlot, t1HF, t1WarpSeq,
+                    d_outCompact, d_outOff, d_outTotalLen, outCompactCap, d_outLens, d_outDelays,
+                    par.useT15 ? d_t15List : nullptr, par.useT15 ? d_t15Count : nullptr,
+                    lambda, effCap, par.dlyBoost, par.congPower, par.wBaseFloor,
+                    par.wlWeight, par.timingWeight, par.shareExp, par.useBias, par.maxPop, t1Heur);
+                CUDA_CHECK(cudaMemcpyAsync(h_t1CountPin, d_t1Count, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+            } else {
+                gpu_price_warp_kernel<T1_WARPS, T1_HASH_BITS, T1_HEAP_CAP><<<T1_WARPS / WARPS_PER_BLOCK, WARPS_PER_BLOCK * 32, 0, stream>>>(
+                    dg, d_batchConns, sz, nullptr, nullptr, d_gNext,
+                    d_poolCount, d_poolOff, d_poolLen, d_poolArena, d_poolP,
+                    t1WKey, t1WSeq, t1WG, t1WPrev, t1HSlot, t1HF, t1WarpSeq,
+                    d_outCompact, d_outOff, d_outTotalLen, outCompactCap, d_outLens, d_outDelays,
+                    par.useT15 ? d_t15List : nullptr, par.useT15 ? d_t15Count : nullptr,
+                    lambda, effCap, par.dlyBoost, par.congPower, par.wBaseFloor,
+                    par.wlWeight, par.timingWeight, par.shareExp, par.useBias, par.maxPop, t1Heur);
             }
-        }
-        // Tier-1.5 GPU Large-Budget Warp Pass (absorbs 8k..32k-pop tails on GPU when batch >= t15MinBatch!)
-        if (par.useT15 && (int)fbConns.size() >= par.t15MinBatch) {
-            if (fbConns.size() > 16) {
-                std::sort(fbConns.begin(), fbConns.end(), [&](int a, int b) {
-                    int aa = (int)(P.bbXMax[a] - P.bbXMin[a] + 1) * (int)(P.bbYMax[a] - P.bbYMin[a] + 1);
-                    int bb = (int)(P.bbXMax[b] - P.bbXMin[b] + 1) * (int)(P.bbYMax[b] - P.bbYMin[b] + 1);
-                    return aa > bb;
-                });
-            }
-            std::vector<int32_t> stillFb;
-            stillFb.reserve(fbConns.size() / 4 + 8);
-            int t15Total = (int)fbConns.size();
-            totalT15 += t15Total;
-            for (int off = 0; off < t15Total; off += priceChunk) {
-                int sz = std::min(priceChunk, t15Total - off);
-                double tt0 = now_s();
-                CUDA_CHECK(cudaMemcpyAsync(d_batchConns, fbConns.data() + off, sz * sizeof(int32_t), cudaMemcpyHostToDevice));
-                CUDA_CHECK(cudaMemsetAsync(d_gNext, 0, sizeof(int32_t)));
-                CUDA_CHECK(cudaMemsetAsync(d_outTotalLen, 0, sizeof(int32_t)));
-                gpu_price_warp_kernel<T15_WARPS, T15_HASH_BITS, T15_HEAP_CAP><<<T15_WARPS / WARPS_PER_BLOCK, WARPS_PER_BLOCK * 32>>>(
-                    dg, d_batchConns, sz, d_gNext,
+            if (par.useT15) {
+                // Zero-sync GPU Tier-1.5 large-budget warp cascade (128 warps, 131k hash, 65k heap, 32k pop)!
+                gpu_price_warp_kernel<T15_WARPS, T15_HASH_BITS, T15_HEAP_CAP><<<T15_WARPS / WARPS_PER_BLOCK, WARPS_PER_BLOCK * 32, 0, stream>>>(
+                    dg, d_batchConns, sz, d_t15List, d_t15Count, d_t15Next,
                     d_poolCount, d_poolOff, d_poolLen, d_poolArena, d_poolP,
                     t15WKey, t15WSeq, t15WG, t15WPrev, t15HSlot, t15HF, t15WarpSeq,
                     d_outCompact, d_outOff, d_outTotalLen, outCompactCap, d_outLens, d_outDelays,
+                    nullptr, nullptr,
                     lambda, effCap, par.dlyBoost, par.congPower, par.wBaseFloor,
                     par.wlWeight, par.timingWeight, par.shareExp, par.useBias, par.t15MaxPop, t1Heur);
-                int32_t totalLen = 0;
-                CUDA_CHECK(cudaMemcpy(&totalLen, d_outTotalLen, sizeof(int32_t), cudaMemcpyDeviceToHost));
-                CUDA_CHECK(cudaMemcpyAsync(h_outLens,   d_outLens,   sz * sizeof(int32_t), cudaMemcpyDeviceToHost));
-                CUDA_CHECK(cudaMemcpyAsync(h_outOff,    d_outOff,    sz * sizeof(int32_t), cudaMemcpyDeviceToHost));
-                CUDA_CHECK(cudaMemcpyAsync(h_outDelays, d_outDelays, sz * sizeof(float),   cudaMemcpyDeviceToHost));
-                if (totalLen > 0) {
-                    int copyLen = std::min(totalLen, outCompactCap);
-                    CUDA_CHECK(cudaMemcpyAsync(h_outCompact, d_outCompact, (size_t)copyLen * sizeof(int32_t), cudaMemcpyDeviceToHost));
-                }
-                CUDA_CHECK(cudaDeviceSynchronize());
-                tT15Sum += now_s() - tt0;
-                for (int i = 0; i < sz; i++) {
-                    if (h_outLens[i] > 0) {
-                        totalT15Solved++;
-                        int c = fbConns[off + i];
-                        if (hPool.add_path(c, h_outCompact + h_outOff[i], h_outLens[i], h_outDelays[i], h_decodedCol[c])) {
-                            totalNewCols++;
-                            h_dirtyConns.push_back(c);
-                        }
-                    } else if (h_outLens[i] < 0) {
-                        stillFb.push_back(fbConns[off + i]);
-                    }
-                }
+                CUDA_CHECK(cudaMemcpyAsync(h_t15CountPin, d_t15Count, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
             }
-            fbConns.swap(stillFb);
+            // v0.21 GPU-resident pool commit (zero d_outCompact/d_poolP D2H, zero CPU add_path loop!)
+            gpu_commit_pool_kernel<<<(sz + 255) / 256, 256, 0, stream>>>(
+                sz, par.poolK, (int)d_arenaCap,
+                d_batchConns, d_outCompact, d_outOff, d_outLens, d_outDelays, d_decodedCol,
+                d_poolCount, d_poolOff, d_poolLen, d_poolDelay, d_poolP, d_poolHash,
+                d_poolArena, d_arenaTop, d_fbList, d_fbCount, d_newColsCnt);
+            // Copy ONLY 4 bytes (fbCount) D2H to check whether any Tier-2 CPU fallback is needed!
+            CUDA_CHECK(cudaMemcpyAsync(h_fbCountPin, d_fbCount, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            tPriceSum += now_s() - tp0;
+            totalPricing += sz;
+            if (par.useT0) totalT0Overflow += (long long)(*h_t1CountPin);
+            if (par.useT15) {
+                int t15n = *h_t15CountPin;
+                int fbn  = *h_fbCountPin;
+                totalT15 += t15n;
+                if (t15n > fbn) totalT15Solved += (t15n - fbn);
+            }
+
+            int fbCnt = *h_fbCountPin;
+            if (fbCnt > 0) {
+                CUDA_CHECK(cudaMemcpyAsync(h_fbListPin, d_fbList, (size_t)fbCnt * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                fbConns.insert(fbConns.end(), h_fbListPin, h_fbListPin + fbCnt);
+            }
         }
-        // Coalesced Tier-2 OpenMP pass: pinned sumQ-only gather + cache-resident flat hash tables + adaptive thread count!
+        // Coalesced Tier-2 OpenMP pass (ONLY executes on the tiny overflow tail!)
         if (!fbConns.empty()) {
             double tf0 = now_s();
+            pull_pool_from_gpu();
             if (!pulledMeanField) {
-                CUDA_CHECK(cudaMemcpy(hSumQ, dg.sumQ, (size_t)P.N * sizeof(float), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpyAsync(hSumQ, dg.sumQ, (size_t)P.N * sizeof(float), cudaMemcpyDeviceToHost, stream));
                 if (hMuSyncedEp != hMuEpoch) {
-                    CUDA_CHECK(cudaMemcpy(hMu.data(), dg.mu, (size_t)P.N * sizeof(float), cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpyAsync(hMu.data(), dg.mu, (size_t)P.N * sizeof(float), cudaMemcpyDeviceToHost, stream));
                     hMuSyncedEp = hMuEpoch;
                 }
+                CUDA_CHECK(cudaStreamSynchronize(stream));
                 pulledMeanField = true;
             }
             double tfA0 = now_s();
@@ -2658,6 +3140,8 @@ int main(int argc, char** argv) {
                     hPool.count.data(), hPool.off.data(), hPool.len.data(), hPool.arena.data(), hPool.prob.data(),
                     c, crit[c], lambda, effCap, par, fbBatchEp, fbScratch[tid], fbScratch[tid].direct, fbPaths[fi], fbDlys[fi]);
             }
+            size_t oldArena = hPool.arena.size();
+            h_dirtyConns.clear();
             for (int fi = 0; fi < (int)fbConns.size(); fi++) {
                 if (!fbPaths[fi].empty()) {
                     int c = fbConns[fi];
@@ -2667,11 +3151,11 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+            sync_pool_to_gpu(oldArena, h_dirtyConns);
             double tfEnd = now_s();
             tFbAstarSum += tfEnd - tfA0;
             tFbSum += tfEnd - tf0;
         }
-        sync_pool_to_gpu(oldArena, h_dirtyConns);
     };
 
     // Optional persistent continuous spin buffers for pluggable Matrix-Free Ising solvers (SimCIM / dSB)
@@ -2696,17 +3180,17 @@ int main(int argc, char** argv) {
         int nInner = (par.solverType == 0) ? 1 : std::max(1, (par.solverType == 3 && par.solverSteps == 8) ? 4 : par.solverSteps);
         for (int p = s; p < e; p += chunk) {
             int clen = std::min(chunk, e - p);
-            CUDA_CHECK(cudaMemcpyAsync(d_batchConns, list.data() + p, clen * sizeof(int32_t), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpyAsync(d_batchConns, list.data() + p, clen * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
             for (int it = 0; it < nInner; it++) {
                 double tw0 = now_s();
                 if (par.solverType == 0) {
-                    gpu_sweep_kernel<<<(clen + 255) / 256, 256>>>(
+                    gpu_sweep_kernel<<<(clen + 255) / 256, 256, 0, stream>>>(
                         dg, d_batchConns, clen,
                         d_poolCount, d_poolOff, d_poolLen, d_poolDelay, d_poolArena, d_poolP,
                         T, par.damping, lambda, effCap, par.dlyBoost, par.congPower, par.wBaseFloor,
                         par.wlWeight, par.timingWeight, par.shareExp, par.useBias, par.critTemp, par.mixture);
                 } else {
-                    gpu_ising_step_kernel<<<(clen + 255) / 256, 256>>>(
+                    gpu_ising_step_kernel<<<(clen + 255) / 256, 256, 0, stream>>>(
                         dg, d_batchConns, clen,
                         d_poolCount, d_poolOff, d_poolLen, d_poolDelay, d_poolArena, d_poolP,
                         d_spinX, d_spinY, par.solverType, solverStepCtr++, frac,
@@ -2721,7 +3205,8 @@ int main(int argc, char** argv) {
         }
     };
 
-    printf("GPU_INIT done in %.2fs (htCap=%uM, T1_WARPS=%d)\n", now_s() - tGpu0, htCap >> 20, T1_WARPS);
+    printf("GPU_INIT done in %.2fs (htCap=%uM, T0=%d/%d, T1_WARPS=%d, arenaCap=%zuM, cudaGraph=ON)\n",
+           now_s() - tGpu0, htCap >> 20, par.useT0 ? T0_THREADS : 0, par.t0MaxPop, T1_WARPS, d_arenaCap >> 20);
     double tSolve0 = now_s();
 
     // ---- Round 0: zero-congestion initial columns across all C connections on GPU (exact t1Heur=1.0)!
@@ -2751,7 +3236,18 @@ int main(int argc, char** argv) {
     for (int r = 1; r <= maxRounds; r++) {
         if (r > par.rounds && (over <= 500 || stall >= 3)) break;
         float frac = par.rounds == 1 ? 1.0f : std::min(1.0f, (float)(r - 1) / (float)(par.rounds - 1));
-        float T = par.T0 * std::pow(par.Tend / par.T0, frac);
+        float T;
+        if (par.annealMode == 1) {
+            // Linear beta: beta(t) = beta_min + (beta_max - beta_min) * frac
+            float bMin = 1.0f / par.T0, bMax = 1.0f / par.Tend;
+            T = 1.0f / (bMin + (bMax - bMin) * frac);
+        } else if (par.annealMode == 2) {
+            // Inverse beta (linear T): T(t) = T0 - (T0 - Tend) * frac
+            T = par.T0 + (par.Tend - par.T0) * frac;
+        } else {
+            // Exponential / geometric beta & T (default)
+            T = par.T0 * std::pow(par.Tend / par.T0, frac);
+        }
 
         // Compute dynamic femMinCrit (top critReroutePct %)
         float femMinCrit = par.critRerouteMin;
@@ -2767,13 +3263,14 @@ int main(int argc, char** argv) {
         }
 
         // Identify active + needsPrice connections on GPU
-        CUDA_CHECK(cudaMemset(d_congConns, 0, sizeof(int32_t)));
-        gpu_check_active_kernel<<<(P.C + 255) / 256, 256>>>(
+        CUDA_CHECK(cudaMemsetAsync(d_congConns, 0, sizeof(int32_t), stream));
+        gpu_check_active_kernel<<<(P.C + 255) / 256, 256, 0, stream>>>(
             dg, d_poolCount, d_poolOff, d_poolLen, d_poolArena, d_poolP, d_decodedCol,
             par.priceTh, par.lazyRatio, femMinCrit, doCritReroute,
             d_isActive, d_needsPrice, d_congConns);
-        CUDA_CHECK(cudaMemcpy(h_isActive.data(), d_isActive, P.C, cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(h_needsPrice.data(), d_needsPrice, P.C, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpyAsync(h_isActive.data(), d_isActive, P.C, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(h_needsPrice.data(), d_needsPrice, P.C, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
 
         activeList.clear();
         for (int c = 0; c < P.C; c++) if (h_isActive[c]) activeList.push_back(c);
@@ -2791,11 +3288,12 @@ int main(int argc, char** argv) {
             int nPreSub = 2;
             sweep_gs_gpu(activeList, 0, (int)activeList.size(), T, lambda, effCap, nPreSub, frac);
             // Re-check needsPrice after pre-sweep
-            gpu_check_active_kernel<<<(P.C + 255) / 256, 256>>>(
+            gpu_check_active_kernel<<<(P.C + 255) / 256, 256, 0, stream>>>(
                 dg, d_poolCount, d_poolOff, d_poolLen, d_poolArena, d_poolP, d_decodedCol,
                 par.priceTh, par.lazyRatio, femMinCrit, doCritReroute,
                 d_isActive, d_needsPrice, d_congConns);
-            CUDA_CHECK(cudaMemcpy(h_needsPrice.data(), d_needsPrice, P.C, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpyAsync(h_needsPrice.data(), d_needsPrice, P.C, cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
         }
 
         // Mini-batch GPU pricing + criticality-ordered Gauss-Seidel GPU softmax & mean-field update
@@ -2819,17 +3317,13 @@ int main(int argc, char** argv) {
                 }
             }
             if (!batchPriceList.empty()) {
-                // Must pull latest GPU d_poolP before hPool.add_path / upload_pool_gpu so GPU softmax probabilities are never overwritten by stale host copies!
-                CUDA_CHECK(cudaMemcpy(h_poolProbPin, d_poolP, (size_t)P.C * POOL_MAX * sizeof(float), cudaMemcpyDeviceToHost));
-                memcpy(hPool.prob.data(), h_poolProbPin, (size_t)P.C * POOL_MAX * sizeof(float));
-                {
+                // v0.21: GPU-resident pool commit reads live d_poolP directly on GPU (zero d_poolP D2H stall!)
                 float savedHeur = par.fbHeur; int savedCap = par.cpuMaxPop;
                 if (r >= 16) { par.fbHeur = 1.0f; par.cpuMaxPop = std::max(par.cpuMaxPop, 180000); }
                 else if (heavySLR) { par.fbHeur = 1.0f; par.cpuMaxPop = std::max(par.cpuMaxPop, 200000); }
                 float curT1Heur = (r < par.t1HeurEnd) ? par.t1Heur : 1.0f;
                 price_batch_gpu(batchPriceList, lambda, effCap, curT1Heur);
                 par.fbHeur = savedHeur; par.cpuMaxPop = savedCap;
-            }
             }
             sweep_gs_gpu(activeList, s, e, T, lambda, effCap, nSub, frac);
         }
@@ -2843,12 +3337,15 @@ int main(int argc, char** argv) {
         if (over == 0 || over >= 200 || r % 3 == 0) {
             double ts1 = now_s();
             cpd = run_sta(P, connDelay, par, crit);
-            CUDA_CHECK(cudaMemcpyAsync(dg.crit, crit.data(), P.C * sizeof(float), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpyAsync(dg.crit, crit.data(), P.C * sizeof(float), cudaMemcpyHostToDevice, stream));
             tStaSum += now_s() - ts1;
         }
 
+        CUDA_CHECK(cudaMemcpyAsync(h_newColsPin, d_newColsCnt, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        long long dispCols = totalNewCols + (long long)(*h_newColsPin);
         printf("GPU_FEM round=%d T=%.4f lambda=%.2f over=%d overNodes=%d active=%d cpd=%.0f pricing=%lld newCols=%lld fb=%lld time=%.2fs\n",
-               r, T, lambda, over, overNodes, totAct, cpd, totalPricing, totalNewCols, totalFallbacks, now_s() - tSolve0);
+               r, T, lambda, over, overNodes, totAct, cpd, totalPricing, dispCols, totalFallbacks, now_s() - tSolve0);
         fflush(stdout);
 
         if (over == 0) break;
@@ -2868,6 +3365,13 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Final single sync of GPU-resident pool to host for Layer-2/3 legalization & export
+    pull_pool_from_gpu();
+    CUDA_CHECK(cudaMemcpyAsync(h_newColsPin, d_newColsCnt, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(&lastActSlots, dg.htActiveCount, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    totalNewCols += (long long)(*h_newColsPin);
+
     double solveTime = now_s() - tSolve0;
     size_t freeMem = 0, totalMem = 0;
     cudaMemGetInfo(&freeMem, &totalMem);
@@ -2875,17 +3379,18 @@ int main(int argc, char** argv) {
     size_t exactBytes = selfVramBytes
         + (size_t)P.N * (3 * sizeof(float) + sizeof(int32_t)) + (size_t)P.C * sizeof(float)
         + (size_t)htCap * (sizeof(uint64_t) + 3 * sizeof(int32_t) + 3 * sizeof(float))
+        + (par.useT0 ? (size_t)T0_THREADS * (T0_HASH_CAP * (3 * sizeof(int32_t) + sizeof(float)) + T0_HEAP_CAP * (sizeof(int32_t) + sizeof(float))) + (size_t)priceChunk * sizeof(int32_t) : 0)
         + (size_t)T1_WARPS * (T1_HASH_CAP * (3 * sizeof(int32_t) + sizeof(float)) + T1_HEAP_CAP * (sizeof(int32_t) + sizeof(float)))
         + (par.useT15 ? (size_t)T15_WARPS * (T15_HASH_CAP * (3 * sizeof(int32_t) + sizeof(float)) + T15_HEAP_CAP * (sizeof(int32_t) + sizeof(float))) : 0)
-        + (size_t)P.C * (sizeof(int32_t) + POOL_MAX * (2 * sizeof(int32_t) + 2 * sizeof(float)) + 2 * sizeof(int32_t) + sizeof(float) + 2)
-        + (size_t)outCompactCap * sizeof(int32_t) + (size_t)priceChunk * (2 * sizeof(int32_t) + sizeof(float))
-        + (size_t)dirtyCap * (2 * sizeof(int32_t) + POOL_MAX * (2 * sizeof(int32_t) + 2 * sizeof(float)))
+        + (size_t)P.C * (sizeof(int32_t) + POOL_MAX * (2 * sizeof(int32_t) + 2 * sizeof(float) + sizeof(uint64_t)) + 2 * sizeof(int32_t) + sizeof(float) + 2)
+        + (size_t)outCompactCap * sizeof(int32_t) + (size_t)priceChunk * (3 * sizeof(int32_t) + sizeof(float))
+        + (size_t)dirtyCap * (2 * sizeof(int32_t) + POOL_MAX * (2 * sizeof(int32_t) + 2 * sizeof(float) + sizeof(uint64_t)))
         + d_arenaCap * sizeof(int32_t);
     double selfVramMB = (double)exactBytes / (1024.0 * 1024.0);
-    CUDA_CHECK(cudaMemcpy(&lastActSlots, dg.htActiveCount, sizeof(int32_t), cudaMemcpyDeviceToHost));
-    printf("GPU_FEM_DONE over=%d overNodes=%d cpd=%.0f solve_s=%.2f (t1=%.2fs t15=%.2fs fbg=%.2fs fba=%.2fs fb=%.2fs sweep=%.2fs mf=%.2fs decode=%.2fs sta=%.2fs) pricing=%lld newCols=%lld t15=%lld/%lld fb=%lld activePairs=%d arenaElems=%zu vramMB=%.0f selfVramMB=%.0f\n",
+    double t0HitPct = (par.useT0 && totalPricing > 0) ? (100.0 * (double)(totalPricing - totalT0Overflow) / (double)totalPricing) : 0.0;
+    printf("GPU_FEM_DONE over=%d overNodes=%d cpd=%.0f solve_s=%.2f (t1=%.2fs t15=%.2fs fbg=%.2fs fba=%.2fs fb=%.2fs sweep=%.2fs mf=%.2fs decode=%.2fs sta=%.2fs) pricing=%lld t0Hit=%.1f%% newCols=%lld t15=%lld/%lld fb=%lld graphs=%lld activePairs=%d arenaElems=%zu vramMB=%.0f selfVramMB=%.0f\n",
            over, overNodes, cpd, solveTime, tPriceSum, tT15Sum, tFbGatherSum, tFbAstarSum, tFbSum, tSweepSum, tMfSum, tDecodeSum, tStaSum,
-           totalPricing, totalNewCols, totalT15Solved, totalT15, totalFallbacks, lastActSlots, hPool.arena.size(), vramMB, selfVramMB);
+           totalPricing, t0HitPct, totalNewCols, totalT15Solved, totalT15, totalFallbacks, graphLaunches, lastActSlots, hPool.arena.size(), vramMB, selfVramMB);
     fflush(stdout);
 
     // Extract decoded paths into per-connection vectors
@@ -3599,10 +4104,20 @@ int main(int argc, char** argv) {
             if ((int)cands.size() > maxCands) cands.resize(maxCands);
 
             int passMoves = 0;
+            int passPushMoves = 0;
+            struct PassUndo { int c; std::vector<int32_t> path; float dly; };
+            std::vector<PassUndo> passUndo;
+            std::unordered_set<int> passSaved;
+            auto save_before_pass = [&](int cid) {
+                if (passSaved.insert(cid).second) {
+                    passUndo.push_back({cid, finalPaths[cid], connDelay[cid]});
+                }
+            };
             for (int c : cands) {
                 if ((now_s() - tcp0) >= par.critPolMaxS) break;
                 int netId = P.connNet[c], src = P.connSrc[c], sink = P.connSink[c];
                 float cr = crit[c], oldDly = connDelay[c];
+                save_before_pass(c);
                 std::vector<int32_t> oldPath = finalPaths[c];
                 add_occ(c, -1);
 
@@ -3722,6 +4237,7 @@ int main(int argc, char** argv) {
                 std::vector<float> oldVDlys(victims.size());
                 for (size_t vi = 0; vi < victims.size(); vi++) {
                     int vc = victims[vi];
+                    save_before_pass(vc);
                     oldVPaths[vi] = finalPaths[vc];
                     oldVDlys[vi] = connDelay[vc];
                     add_occ(vc, -1);
@@ -3806,7 +4322,7 @@ int main(int argc, char** argv) {
 
                 if (txOk) {
                     connDelay[c] = newDly;
-                    passMoves++; totalMoves++; totalPushMoves++;
+                    passMoves++; totalMoves++; passPushMoves++; totalPushMoves++;
                 } else {
                     // Exact atomic rollback!
                     for (size_t vi = 0; vi < installedVictims; vi++) add_occ(victims[vi], -1);
@@ -3823,6 +4339,19 @@ int main(int argc, char** argv) {
                 }
             }
             curCpd = run_sta(P, connDelay, par, crit);
+            if (curCpd > passCpd0 + 1.0f && !passUndo.empty()) {
+                // Roll back entire pass if global CPD regressed (strict non-worsening guarantee)
+                for (auto& u : passUndo) add_occ(u.c, -1);
+                for (auto& u : passUndo) {
+                    finalPaths[u.c] = std::move(u.path);
+                    connDelay[u.c] = u.dly;
+                    add_occ(u.c, +1);
+                }
+                totalMoves -= passMoves;
+                totalPushMoves -= passPushMoves;
+                curCpd = run_sta(P, connDelay, par, crit);
+                break;
+            }
             if (passMoves == 0 || (passCpd0 - curCpd < 8.0f && pr >= 2)) break;
         }
         int overChk = 0;

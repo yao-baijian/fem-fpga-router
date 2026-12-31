@@ -1,12 +1,9 @@
 #!/usr/bin/env python3
-"""Generate publication-grade 3-panel Figure 2 (Solver Architecture Overview) for FEMRoute.
-Dedicated strictly to Section 3 (Methodology):
-  (a) Outer FEM Loop: Dynamic Path Pools & Criticality-Ordered Gauss-Seidel Sweeps (Sec. 3.1-3.2)
-  (b) Lock-Free GPU/CPU Pricing Engine, 3-Layer Legalization & Push-Aside Polish (Sec. 3.3)
-  (c) Unified Multi-Architecture FEM2 Bridge & Vivado Signoff (Sec. 3.4)
-Strict visual unity across ALL figures (Figs. 1-5):
-  - Fixed width 10.5 in, Libertinus Sans + STIX math, pure black (#000000) text
-  - Strictly 3 unified font sizes: F_LARGE=12.0, F_MED=9.5, F_SMALL=7.8
+"""Generate streamlined, high-legibility Figure 2 (End-to-End Architecture Overview) for FEMRoute.
+Layout: 5 progressive horizontal stages (Steps 1..5), each pairing:
+  - Upper visual schematic + compute-device placement badge (GPU / CPU / Hybrid)
+  - Compact 2-line mechanism summary directly beneath (no redundant pseudocode row, no 'Tier' rail collision)
+Width = 10.5 in, Height = 3.30 in -> crisp 8.2-11.0 pt figure fonts (5.4-7.2 pt printed, matching Figs. 1, 3-5).
 """
 import os
 import numpy as np
@@ -15,48 +12,56 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.patches import FancyBboxPatch, FancyArrowPatch, Circle, Rectangle, Polygon
 
-F_LARGE = 10.5   # bare (a), (b), (c)
-F_MED   = 8.4    # card headers
-F_SMALL = 6.9    # inner annotations
+F_TITLE = 8.9    # Step 1..5 headers (fits comfortably inside COL_W=19.52)
+F_MED   = 7.4    # compact 2-line summaries & outer loop label
+F_SMALL = 7.2    # schematic annotations & device pills
 
 C_BLACK    = "#1E293B"
 C_MUTED    = "#64748B"
 C_SURF     = "#FAFBFD"
-C_LINE     = "#D8E0EA"
-C_GRID     = "#E8EDF3"
+C_LINE     = "#CBD5E1"
+C_GRID     = "#E2E8F0"
 
-C_PETROL   = "#7C8EA6"   # Soft Dusty Slate-Indigo
-C_TEAL     = "#9BB2C7"   # Soft Mist-Slate
-C_MIST     = "#F1F5F8"   # Pale Cool Wash
-C_MIST_MID = "#C4D3E0"   # Soft Light Slate
-
-C_AMBER    = "#5E9E8B"   # Soft Sage-Emerald (primary highlight)
-C_AMBER_L  = "#ECF5F2"   # Pale Sage Wash
-C_SAGE     = "#C5888A"   # Soft Dusty Rose (accent)
+# Soft editorial palette (identical across Figs. 1-5)
+C_GPU      = "#5E9E8B"   # Soft Sage-Emerald (GPU compute)
+C_GPU_L    = "#EAF4F0"   # Pale Sage Wash
+C_CPU      = "#7C8EA6"   # Soft Dusty Slate-Indigo (CPU compute)
+C_CPU_L    = "#EFF3F7"   # Pale Slate Wash
+C_HYB      = "#8E84AE"   # Soft Muted Lavender (Hybrid GPU+CPU)
+C_HYB_L    = "#F3F1F8"   # Pale Lavender Wash
+C_TEAL     = "#9BB2C7"   # Soft Mist-Slate accent
+C_ROSE     = "#C5888A"   # Soft Dusty Rose (conflict / alert)
 
 plt.rcParams.update({
     "font.family": "sans-serif",
     "font.sans-serif": ["Libertinus Sans", "Linux Biolinum O", "DejaVu Sans"],
     "mathtext.fontset": "stix",
-    "font.size": F_SMALL,
+    "font.size": F_MED,
     "text.color": C_BLACK,
 })
 
-fig, ax = plt.subplots(figsize=(10.5, 3.35), dpi=300)
+# Exact 1:1 physical data aspect (10.5 in x 3.32 in -> X: [0, 105], Y: [0, 33.2])
+FIG_W = 10.5
+X_SPAN = 105.0
+Y_SPAN = 33.2
+FIG_H = FIG_W * (Y_SPAN / X_SPAN)
+
+fig, ax = plt.subplots(figsize=(FIG_W, FIG_H), dpi=300)
 fig.patch.set_facecolor("white")
-ax.set_xlim(0, 100)
-ax.set_ylim(-2.2, 30.8)
+ax.set_xlim(0, X_SPAN)
+ax.set_ylim(0, Y_SPAN)
+ax.set_aspect("equal", adjustable="box")
 ax.axis("off")
 
 
-def rbox(x, y, w, h, fc="white", ec=C_GRID, lw=0.8, r=0.55, z=2, ls="-", alpha=1.0):
+def rbox(x, y, w, h, fc="white", ec=C_GRID, lw=0.85, r=0.65, z=2, ls="-", alpha=1.0):
     p = FancyBboxPatch((x, y), w, h, boxstyle=f"round,pad=0.0,rounding_size={r}",
                        facecolor=fc, edgecolor=ec, linewidth=lw, linestyle=ls, zorder=z, alpha=alpha)
     ax.add_patch(p)
     return p
 
 
-def arrow(x1, y1, x2, y2, col=C_MUTED, lw=1.1, rad=0.0, ls="-", z=5, head=4.2):
+def arrow(x1, y1, x2, y2, col=C_MUTED, lw=1.2, rad=0.0, ls="-", z=6, head=4.2):
     a = FancyArrowPatch((x1, y1), (x2, y2),
                         connectionstyle=f"arc3,rad={rad}",
                         arrowstyle=f"-|>,head_length={head},head_width={head*0.58}",
@@ -64,246 +69,268 @@ def arrow(x1, y1, x2, y2, col=C_MUTED, lw=1.1, rad=0.0, ls="-", z=5, head=4.2):
     ax.add_patch(a)
 
 
-def panel_frame(x, y, w, h, letter):
-    rbox(x, y, w, h, fc=C_SURF, ec=C_LINE, lw=0.85, r=0.7, z=0)
-    ax.text(x + w / 2.0, y - 1.50, f"({letter})", fontsize=F_LARGE, fontweight="bold",
-            color=C_BLACK, va="center", ha="center", zorder=4)
+# =========================================================================
+# GRID GEOMETRY: 5 Wide Equal-Width Stage Columns (No Left Rail!)
+# =========================================================================
+N_COLS = 5
+COL_X0 = 0.6
+COL_GAP = 1.55
+COL_W = (104.4 - COL_X0 - (N_COLS - 1) * COL_GAP) / N_COLS  # 19.52 per column
+col_xs = [COL_X0 + i * (COL_W + COL_GAP) for i in range(N_COLS)]
+
+# Vertical layout:
+# Top bar (loop arc + device legend): y = 29.0 .. 32.8
+# Main Schematic Card:                y =  7.4 .. 28.6 (h = 21.2)
+# Compact 2-Line Summary Strip:       y =  0.5 ..  6.6 (h =  6.1)
+Y_SCH, H_SCH = 7.4, 21.2
+Y_SUM, H_SUM = 0.5,  6.1
+
+# Horizontal stage progression arrows between adjacent schematic cards
+for i in range(N_COLS - 1):
+    ax_x1 = col_xs[i] + COL_W + 0.14
+    ax_x2 = col_xs[i + 1] - 0.14
+    arrow(ax_x1, Y_SCH + H_SCH * 0.44, ax_x2, Y_SCH + H_SCH * 0.44, col=C_CPU, lw=1.55, head=4.6)
+
+# Outer Iterative FEM Loop Return Arc spanning Steps 2 -> 3 -> 4
+loop_x_start = col_xs[3] + COL_W * 0.50
+loop_x_end   = col_xs[1] + COL_W * 0.50
+loop_y_top   = 31.3
+ax.plot([loop_x_start, loop_x_start], [Y_SCH + H_SCH + 0.15, loop_y_top], color=C_GPU, lw=1.4, zorder=5)
+ax.plot([loop_x_start, loop_x_end],   [loop_y_top, loop_y_top], color=C_GPU, lw=1.4, zorder=5)
+arrow(loop_x_end, loop_y_top, loop_x_end, Y_SCH + H_SCH + 0.15, col=C_GPU, lw=1.4, head=4.4)
+ax.text((loop_x_start + loop_x_end) / 2.0, loop_y_top,
+        "  Outer FEM Rounds $r = 1 \\ldots R_{\\max}$ (until zero overlaps or converged)  ",
+        fontsize=F_MED, fontweight="bold", color=C_BLACK, ha="center", va="center", zorder=6,
+        bbox=dict(boxstyle="round,pad=0.20", fc="white", ec=C_GPU, lw=0.85))
+
+# Compact device legend pills in top-left above Step 1
+leg_y = 31.2
+for lx, lw_b, fc, lbl in [
+    (col_xs[0] + 0.1,  5.6, C_GPU, "GPU"),
+    (col_xs[0] + 6.4,  5.6, C_CPU, "CPU"),
+    (col_xs[0] + 12.7, 6.7, C_HYB, "Hybrid"),
+]:
+    rbox(lx, leg_y - 1.25, lw_b, 2.5, fc=fc, ec="none", lw=0, r=0.55, z=3)
+    ax.text(lx + lw_b / 2.0, leg_y, lbl, fontsize=F_SMALL, fontweight="bold", color="white",
+            ha="center", va="center", zorder=4)
+
+
+def stage_frame(cx, step_num, title, dev_label, dev_fc, dev_bg, sum_l1, sum_l2):
+    """Draw unified column container: top schematic card + bottom 2-line summary strip."""
+    # Upper schematic card
+    rbox(cx, Y_SCH, COL_W, H_SCH, fc="white", ec=C_LINE, lw=0.9, r=0.65, z=1)
+    # Stage title strip
+    rbox(cx, Y_SCH + H_SCH - 3.6, COL_W, 3.6, fc=dev_bg, ec=C_LINE, lw=0.7, r=0.65, z=2)
+    ax.text(cx + COL_W / 2.0, Y_SCH + H_SCH - 1.80, f"Step {step_num}: {title}",
+            fontsize=F_TITLE, fontweight="bold", color=C_BLACK, ha="center", va="center", zorder=3)
+    # Compute device pill
+    pw = COL_W - 2.0
+    rbox(cx + 1.0, Y_SCH + H_SCH - 6.5, pw, 2.4, fc=dev_fc, ec="none", lw=0, r=0.55, z=3)
+    ax.text(cx + COL_W / 2.0, Y_SCH + H_SCH - 5.3, dev_label,
+            fontsize=F_SMALL, fontweight="bold", color="white", ha="center", va="center", zorder=4)
+
+    # Compact bottom 2-line summary strip
+    rbox(cx, Y_SUM, COL_W, H_SUM, fc=C_SURF, ec=C_LINE, lw=0.85, r=0.6, z=1)
+    ax.add_patch(Rectangle((cx + 0.08, Y_SUM + 0.55), 0.45, H_SUM - 1.10,
+                           facecolor=dev_fc, edgecolor="none", zorder=2.5))
+    ax.text(cx + 1.15, Y_SUM + H_SUM * 0.68, sum_l1,
+            fontsize=F_MED, color=C_BLACK, ha="left", va="center", zorder=3)
+    ax.text(cx + 1.15, Y_SUM + H_SUM * 0.28, sum_l2,
+            fontsize=F_MED, color=C_BLACK, ha="left", va="center", zorder=3)
 
 
 # =========================================================================
-# PANEL (a): Outer FEM Loop — Dynamic Path Pools & Annealing (Sec. 3.1-3.2)
+# STEP 1: Multi-Arch Export & GPU Pool Initialization
 # =========================================================================
-panel_frame(0.4, 0.5, 32.0, 29.9, "a")
+cx = col_xs[0]
+stage_frame(
+    cx, 1, "Export & Init", "CPU Export → GPU", C_CPU, C_CPU_L,
+    "CSR RRG & timing DAG $G_T$",
+    "Seed $r{=}0$ paths ($|\\mathcal{P}_c|{=}1$)"
+)
 
-# Top card: Dynamic Path-Simplex Pools & Annealing
-rbox(1.4, 15.2, 30.0, 14.3, fc="white", ec=C_GRID, lw=0.75, r=0.5, z=1)
-ax.text(16.4, 28.3, "Dynamic Path Pools (e.g., $P_1$--$P_4$, $|\\mathcal{P}_c| \\leq K$)",
-        fontsize=F_MED, fontweight="bold", color=C_BLACK, ha="center", va="center", zorder=3)
-
-# Left mini-chart: High T (diffuse)
-ax.text(6.6, 25.9, "High $T$", fontsize=F_SMALL, color=C_BLACK, ha="center", va="center")
-ax.plot([2.5, 10.7], [20.3, 20.3], color=C_LINE, lw=0.8, zorder=2)
-bar_cols = [C_AMBER, C_PETROL, C_TEAL, C_MIST_MID]
-for i, (h, col) in enumerate(zip([3.7, 2.8, 1.9, 1.0], bar_cols)):
-    ax.add_patch(Rectangle((2.85 + i * 1.95, 20.3), 1.62, h,
-                           facecolor=col, edgecolor="white", linewidth=0.8, zorder=3))
-    ax.text(3.66 + i * 1.95, 19.2, f"$P_{i+1}$", fontsize=F_SMALL, ha="center", color=C_BLACK)
-
-# Center annealing arrow
-arrow(11.3, 22.7, 15.0, 22.7, col=C_AMBER, lw=1.45, head=4.0)
-ax.text(13.15, 24.3, "$T_c \\downarrow$", fontsize=F_SMALL, fontweight="bold", color=C_BLACK, ha="center")
-ax.text(13.15, 21.1, "ColGen", fontsize=F_SMALL, color=C_BLACK, ha="center")
-
-# Right mini-chart: Low T (sharp)
-ax.text(19.9, 25.9, "Low $T$", fontsize=F_SMALL, fontweight="bold", color=C_BLACK, ha="center", va="center")
-ax.plot([15.8, 24.0], [20.3, 20.3], color=C_LINE, lw=0.8, zorder=2)
-for i, (h, col) in enumerate(zip([4.6, 0.35, 0.20, 0.12], bar_cols)):
-    ax.add_patch(Rectangle((16.15 + i * 1.95, 20.3), 1.62, h,
-                           facecolor=col, edgecolor="white", linewidth=0.8, zorder=3))
-    ax.text(16.96 + i * 1.95, 19.2, f"$P_{i+1}$", fontsize=F_SMALL, ha="center", color=C_BLACK)
-
-# Mean-field box on right of top card
-rbox(24.4, 19.6, 6.2, 6.8, fc=C_MIST, ec=C_PETROL, lw=0.85, r=0.4, z=3)
-ax.text(27.5, 24.9, "Mean Field", fontsize=F_SMALL, fontweight="bold", color=C_BLACK, ha="center", va="center")
-ax.text(27.5, 23.0, "$S_v, q_{i,v}$", fontsize=F_SMALL, color=C_BLACK, ha="center", va="center")
-ax.text(27.5, 21.1, "$S_{i,v}, \\mu_v$", fontsize=F_SMALL, color=C_BLACK, ha="center", va="center")
-
-# Criticality-Temperature Bar at bottom of top card
-n_seg = 36
-bar_x, bar_w = 2.4, 28.0
-c_start = np.array([0.369, 0.620, 0.545])  # Soft Sage-Emerald (#5E9E8B)
-c_mid   = np.array([0.608, 0.698, 0.780])  # Soft Mist-Slate (#9BB2C7)
-c_end   = np.array([0.486, 0.557, 0.651])  # Soft Dusty Slate-Indigo (#7C8EA6)
-for s in range(n_seg):
-    t = s / (n_seg - 1)
-    rgb = (1 - 2 * t) * c_start + (2 * t) * c_mid if t < 0.5 else (2 - 2 * t) * c_mid + (2 * t - 1) * c_end
-    ax.add_patch(Rectangle((bar_x + s * (bar_w / n_seg), 16.05), bar_w / n_seg + 0.06, 1.95,
-                           facecolor=rgb, edgecolor="none", zorder=3))
-ax.text(bar_x + 0.8, 17.02, "High crit: freeze early", fontsize=F_SMALL, fontweight="bold", color="white", va="center", ha="left", zorder=4)
-ax.text(bar_x + bar_w - 0.8, 17.02, "Low crit: yield", fontsize=F_SMALL, fontweight="bold", color="white", va="center", ha="right", zorder=4)
-
-# Bottom card: Criticality-Ordered Gauss-Seidel Waves & AHS
-rbox(1.4, 1.4, 30.0, 12.6, fc="white", ec=C_GRID, lw=0.75, r=0.5, z=1)
-ax.text(16.4, 12.8, "Gauss-Seidel Waves & Updates",
-        fontsize=F_MED, fontweight="bold", color=C_BLACK, ha="center", va="center", zorder=3)
-
-waves = [
-    (2.3, 9.1, 8.6, C_AMBER,  "white", "Wave 1 (crit)"),
-    (11.6, 6.7, 8.6, C_PETROL, "white", "Wave 2 (mid)"),
-    (20.9, 4.3, 9.2, C_TEAL,   "white", "Wave 3 (slack)"),
-]
-for wx, wy, ww, wc, tc, wlbl in waves:
-    rbox(wx, wy, ww, 2.05, fc=wc, ec="none", lw=0, r=0.35, z=3)
-    ax.text(wx + ww / 2, wy + 1.02, wlbl, fontsize=F_SMALL, fontweight="bold", color=tc, ha="center", va="center", zorder=4)
-
-arrow(11.0, 9.8, 12.5, 8.8, col=C_MUTED, lw=1.05, head=3.5)
-ax.text(12.3, 10.1, "$S_v$", fontsize=F_SMALL, fontweight="bold", color=C_BLACK, ha="center")
-arrow(20.3, 7.4, 21.8, 6.4, col=C_MUTED, lw=1.05, head=3.5)
-ax.text(21.6, 7.7, "$S_v$", fontsize=F_SMALL, fontweight="bold", color=C_BLACK, ha="center")
-
-# Bottom update badges inside Panel (a)
-rbox(2.3, 2.1, 12.4, 2.3, fc=C_SURF, ec=C_LINE, lw=0.75, r=0.35, z=3)
-ax.text(8.5, 3.25, "Decode $\\hat{k}_c$ & STA", fontsize=F_SMALL, fontweight="bold", color=C_BLACK, ha="center", va="center", zorder=4)
-
-rbox(15.7, 2.1, 14.4, 1.8, fc=C_MIST, ec=C_PETROL, lw=0.8, r=0.35, z=3)
-ax.text(22.9, 3.0, "$\\mu_v \\uparrow$ & AHS ($\\lambda$ cap)", fontsize=F_SMALL, fontweight="bold", color=C_BLACK, ha="center", va="center", zorder=4)
-
-arrow(13.5, 15.15, 13.5, 14.05, col=C_PETROL, lw=1.15, head=3.8)
-arrow(19.3, 14.05, 19.3, 15.15, col=C_TEAL, lw=1.15, head=3.8)
-
-
-# =========================================================================
-# PANEL (b): Lock-Free GPU/CPU Engine & Legalization (Sec. 3.3)
-# =========================================================================
-panel_frame(34.2, 0.5, 39.8, 29.9, "b")
-
-# Row 1: Tier-1 GPU & Tier-2 CPU Tail
-rbox(35.2, 18.6, 20.6, 10.9, fc="white", ec=C_GRID, lw=0.75, r=0.5, z=1)
-ax.text(45.5, 28.3, "Tier-1: 1,024 CUDA Warps", fontsize=F_MED, fontweight="bold", color=C_BLACK, ha="center", va="center")
-
-lane_pattern = [
-    [C_PETROL, C_PETROL, C_PETROL, C_PETROL, C_PETROL, C_PETROL, C_TEAL, C_TEAL],
-    [C_PETROL, C_PETROL, C_PETROL, C_TEAL, C_TEAL, C_TEAL, C_MIST_MID, C_MIST_MID],
-    [C_PETROL, C_PETROL, C_TEAL, C_TEAL, C_MIST_MID, C_MIST_MID, C_MIST, C_MIST],
-    [C_AMBER,  C_PETROL, C_PETROL, C_TEAL, C_TEAL, C_MIST_MID, C_MIST, C_MIST],
-]
-for r in range(4):
-    for c in range(8):
-        lx = 36.2 + c * 1.15
-        ly = 22.1 + r * 1.05
-        ax.add_patch(Rectangle((lx, ly), 0.96, 0.84, facecolor=lane_pattern[r][c],
-                               edgecolor="white", linewidth=0.5, zorder=3))
-ax.text(40.8, 20.1, "32-lane A*", fontsize=F_SMALL, color=C_BLACK, ha="center")
-
-rx, ry = 47.4, 24.15
-ax.add_patch(Circle((rx, ry), 0.45, facecolor=C_PETROL, edgecolor="none", zorder=4))
-for fy in [26.0, 24.75, 23.50, 22.25]:
-    ax.plot([rx + 0.35, 52.3], [ry, fy], color=C_LINE, lw=1.15, zorder=3)
-    ax.add_patch(Circle((52.5, fy), 0.36, facecolor=C_TEAL, edgecolor="none", zorder=4))
-ax.text(50.2, 20.1, "Read-only RRG", fontsize=F_SMALL, color=C_BLACK, ha="center")
-
-# Tier-2 CPU Tail
-rbox(57.4, 18.6, 15.6, 10.9, fc="white", ec=C_GRID, lw=0.75, r=0.5, z=1)
-ax.text(65.2, 28.3, "Tier-2: CPU Tail", fontsize=F_MED, fontweight="bold", color=C_BLACK, ha="center", va="center")
-
-for i in range(4):
-    cx = 58.3 + i * 1.68
-    rbox(cx, 22.5, 1.38, 3.3, fc=C_MIST, ec=C_TEAL, lw=0.75, r=0.22, z=3)
-    ax.text(cx + 0.69, 24.15, f"{i+1}", fontsize=F_SMALL, fontweight="bold", color=C_BLACK, ha="center", va="center", zorder=4)
-ax.text(61.55, 20.1, "OpenMP", fontsize=F_SMALL, color=C_BLACK, ha="center")
-
-for i, bh in enumerate([3.4, 2.55, 1.75, 1.05]):
-    ax.add_patch(Rectangle((66.05 + i * 1.45, 22.4), 1.20, bh, facecolor=C_TEAL,
-                           edgecolor="white", linewidth=0.8, zorder=3))
-ax.text(68.9, 20.1, "Pinned $S_v$", fontsize=F_SMALL, color=C_BLACK, ha="center")
-
-arrow(55.9, 24.15, 57.3, 24.15, col=C_MUTED, lw=1.15, head=3.8)
-
-# Middle connector strip: Lock-Free Pricing -> Pool Update
-rbox(35.2, 13.4, 37.8, 3.9, fc=C_MIST, ec=C_PETROL, lw=0.8, r=0.45, z=2)
-ax.text(54.1, 15.35, "Pool Update & Atomic Mean-Field Rebuild",
-        fontsize=F_SMALL, fontweight="bold", color=C_BLACK, ha="center", va="center", zorder=4)
-arrow(45.5, 18.55, 45.5, 17.35, col=C_PETROL, lw=1.15, head=3.8)
-arrow(65.2, 18.55, 65.2, 17.35, col=C_MUTED, lw=1.1, head=3.8)
-
-# Row 3: L1 -> L2 Overlap Reduction + Conditional Push-Aside Polish (strict Alg. 1 order!)
-rbox(35.2, 1.4, 18.2, 10.6, fc="white", ec=C_GRID, lw=0.75, r=0.5, z=1)
-ax.text(44.3, 10.8, "L1 (FEM) $\\to$ L2 Polish", fontsize=F_MED, fontweight="bold", color=C_BLACK, ha="center", va="center")
-
-cx_pts = np.linspace(36.6, 51.8, 50)
-cy_pts = 3.75 + 4.95 * np.exp(-0.27 * (cx_pts - 36.6))
-ax.plot([36.6, 52.1], [3.75, 3.75], color=C_BLACK, lw=0.85, zorder=3)
-ax.plot([36.6, 36.6], [3.75, 9.15], color=C_BLACK, lw=0.85, zorder=3)
-ax.plot([47.4, 47.4], [3.75, 9.00], color=C_GRID, lw=0.8, ls=":", zorder=2)
-
-ax.fill_between(cx_pts, 3.75, cy_pts, color=C_AMBER_L, alpha=0.82, zorder=2)
-ax.plot(cx_pts, cy_pts, color=C_AMBER, lw=2.1, zorder=4)
-ax.scatter([36.8, 47.4, 51.7], [8.55, 4.05, 3.80], color=[C_AMBER, C_PETROL, C_SAGE], s=24, zorder=5)
-ax.text(38.0, 8.55, "High", fontsize=F_SMALL, fontweight="bold", color=C_BLACK, va="center")
-ax.text(47.4, 5.45, "Low", fontsize=F_SMALL, fontweight="bold", color=C_BLACK, ha="center")
-ax.text(51.4, 5.25, "$\\approx 0$", fontsize=F_SMALL, fontweight="bold", color=C_BLACK, ha="center")
-ax.text(42.0, 2.35, "L1 (FEM)", fontsize=F_SMALL, color=C_BLACK, ha="center")
-ax.text(49.7, 2.35, "L2 (opt.)", fontsize=F_SMALL, fontweight="bold", color=C_BLACK, ha="center")
-
-# Push-Aside Polish (runs after L2, BEFORE L3 import!)
-rbox(54.8, 1.4, 18.2, 10.6, fc="white", ec=C_GRID, lw=0.75, r=0.5, z=1)
-ax.text(63.9, 10.8, "Push-Aside (Cond.)", fontsize=F_MED, fontweight="bold", color=C_BLACK, ha="center", va="center")
-
-ax.text(58.8, 8.65, "Before", fontsize=F_SMALL, color=C_BLACK, ha="center")
-ax.plot([55.9, 61.8], [5.95, 5.95], color=C_TEAL, lw=2.0, zorder=3)
-ax.plot([55.9, 57.0, 57.0, 60.7, 60.7, 61.8], [4.65, 4.65, 7.15, 7.15, 4.65, 4.65], color=C_AMBER, lw=2.1, zorder=4)
-ax.scatter([55.9, 61.8], [4.65, 4.65], color=C_AMBER, s=14, zorder=5)
-ax.scatter([55.9, 61.8], [5.95, 5.95], color=C_TEAL, s=14, zorder=5)
-
-arrow(62.4, 5.95, 65.0, 5.95, col=C_PETROL, lw=1.25, head=3.8)
-
-ax.text(68.9, 8.65, "After", fontsize=F_SMALL, fontweight="bold", color=C_BLACK, ha="center")
-ax.plot([65.6, 72.0], [6.40, 6.40], color=C_AMBER, lw=2.2, zorder=4)
-ax.plot([65.6, 66.8, 66.8, 70.8, 70.8, 72.0], [5.00, 5.00, 3.85, 3.85, 5.00, 5.00], color=C_TEAL, lw=1.8, zorder=3)
-ax.scatter([65.6, 72.0], [6.40, 6.40], color=C_AMBER, s=14, zorder=5)
-ax.scatter([65.6, 72.0], [5.00, 5.00], color=C_TEAL, s=14, zorder=5)
-
-ax.text(63.9, 2.35, "Atomic swap $\\to$ L3", fontsize=F_SMALL, color=C_BLACK, ha="center")
-
-arrow(44.3, 13.35, 44.3, 12.05, col=C_PETROL, lw=1.15, head=3.8)
-arrow(53.5, 6.7, 54.7, 6.7, col=C_MUTED, lw=1.1, head=3.6)
-
-
-# =========================================================================
-# PANEL (c): Unified Multi-Architecture Bridge & Vivado Signoff (Sec. 3.4)
-# =========================================================================
-panel_frame(75.8, 0.5, 23.8, 29.9, "c")
-
-rbox(76.8, 13.9, 21.8, 15.6, fc="white", ec=C_GRID, lw=0.75, r=0.5, z=1)
-ax.text(87.7, 28.3, "3 FPGA Generations", fontsize=F_MED, fontweight="bold", color=C_BLACK, ha="center", va="center")
-
-# UltraScale
-rbox(77.7, 21.4, 9.4, 5.7, fc=C_SURF, ec=C_LINE, lw=0.75, r=0.35, z=2)
-ax.text(82.4, 26.1, "UltraScale", fontsize=F_SMALL, fontweight="bold", color=C_BLACK, ha="center")
+# Three compact FPGA generation chips
+chip_w, chip_h, chip_y = 5.6, 4.3, 17.0
+for idx, (lbl, xoff) in enumerate([("US", 0.85), ("US+ SLR", 6.95), ("Versal", 13.05)]):
+    rbox(cx + xoff, chip_y, chip_w, chip_h, fc=C_SURF, ec=C_LINE, lw=0.7, r=0.35, z=2)
+    ax.text(cx + xoff + chip_w / 2.0, chip_y + 3.25, lbl,
+            fontsize=F_SMALL - 0.3, fontweight="bold", color=C_BLACK, ha="center", va="center", zorder=3)
+# Mini grid in US
 for r in range(2):
-    for c in range(3):
-        ax.add_patch(Rectangle((78.75 + c * 2.55, 22.15 + r * 1.50), 2.05, 1.10,
-                               facecolor=C_MIST, edgecolor=C_TEAL, lw=0.6, zorder=3))
+    for c in range(2):
+        ax.add_patch(Rectangle((cx + 1.55 + c * 2.25, chip_y + 0.45 + r * 1.05), 1.85, 0.78,
+                               facecolor=C_CPU_L, edgecolor=C_TEAL, lw=0.5, zorder=3))
+# 2-SLR bars in US+ SLR
+rbox(cx + 7.55, chip_y + 1.55, 4.4, 0.82, fc=C_CPU_L, ec=C_TEAL, lw=0.5, r=0.15, z=3)
+rbox(cx + 7.55, chip_y + 0.40, 4.4, 0.82, fc=C_CPU_L, ec=C_TEAL, lw=0.5, r=0.15, z=3)
+for sx in [cx + 8.45, cx + 9.75, cx + 11.05]:
+    ax.plot([sx, sx], [chip_y + 1.22, chip_y + 1.55], color=C_GPU, lw=1.1, zorder=4)
+# Mini DAG in Versal
+dag = [(cx + 13.85, chip_y + 1.3), (cx + 15.85, chip_y + 2.05), (cx + 15.85, chip_y + 0.55), (cx + 17.85, chip_y + 1.3)]
+for a, b in [(0, 1), (0, 2), (1, 3), (2, 3)]:
+    ax.plot([dag[a][0], dag[b][0]], [dag[a][1], dag[b][1]],
+            color=C_GPU if (a, b) in [(0, 1), (1, 3)] else C_TEAL, lw=1.0, zorder=3)
+for i, (dxp, dyp) in enumerate(dag):
+    ax.add_patch(Circle((dxp, dyp), 0.32, facecolor=C_GPU if i in (0, 1, 3) else C_CPU, edgecolor="none", zorder=4))
 
-# UltraScale+ 2-SLR
-rbox(88.2, 21.4, 9.5, 5.7, fc=C_SURF, ec=C_LINE, lw=0.75, r=0.35, z=2)
-ax.text(92.95, 26.1, "UltraScale+", fontsize=F_SMALL, fontweight="bold", color=C_BLACK, ha="center")
-rbox(89.1, 23.90, 7.7, 1.38, fc=C_MIST, ec=C_TEAL, lw=0.65, r=0.2, z=3)
-rbox(89.1, 21.90, 7.7, 1.38, fc=C_MIST, ec=C_TEAL, lw=0.65, r=0.2, z=3)
-ax.text(92.95, 24.59, "SLR 1", fontsize=F_SMALL, fontweight="bold", color=C_BLACK, ha="center", va="center", zorder=4)
-ax.text(92.95, 22.59, "SLR 0", fontsize=F_SMALL, fontweight="bold", color=C_BLACK, ha="center", va="center", zorder=4)
-for sx in [90.35, 91.65, 92.95, 94.25, 95.55]:
-    ax.plot([sx, sx], [23.28, 23.90], color=C_AMBER, lw=1.15, zorder=4)
+arrow(cx + COL_W / 2.0, 16.9, cx + COL_W / 2.0, 15.0, col=C_CPU, lw=1.15, head=3.5)
 
-# Versal ACAP
-rbox(77.7, 14.7, 20.0, 5.9, fc=C_SURF, ec=C_LINE, lw=0.75, r=0.35, z=2)
-ax.text(87.7, 19.65, "Versal ACAP", fontsize=F_SMALL, fontweight="bold", color=C_BLACK, ha="center")
-for c in range(3):
-    ax.add_patch(Rectangle((78.9 + c * 2.35, 16.5), 1.75, 2.2,
-                           facecolor=C_MIST, edgecolor=C_TEAL, lw=0.65, zorder=3))
-ax.text(82.1, 15.5, "RRG", fontsize=F_SMALL, color=C_BLACK, ha="center", va="center", zorder=4)
+# Fixed GPU VRAM block
+rbox(cx + 0.9, 8.3, COL_W - 1.8, 6.5, fc=C_GPU_L, ec=C_GPU, lw=0.85, r=0.5, z=2)
+ax.text(cx + COL_W / 2.0, 13.5, "GPU VRAM (FEM2)", fontsize=F_SMALL, fontweight="bold", color=C_BLACK, ha="center", va="center", zorder=3)
+for bx, bw, blbl in [(cx + 1.4, 5.2, "RRG"), (cx + 7.1, 5.3, "DAG $G_T$"), (cx + 12.9, 5.2, "Pool $\\mathcal{P}_c$")]:
+    rbox(bx, 9.2, bw, 2.9, fc="white", ec=C_GPU, lw=0.7, r=0.35, z=3)
+    ax.text(bx + bw / 2.0, 10.65, blbl, fontsize=F_SMALL - 0.2, color=C_BLACK, ha="center", va="center", zorder=4)
 
-dag_pts = [(89.0, 17.55), (92.0, 18.55), (92.0, 16.55), (95.9, 17.55)]
-for (a, b) in [(0, 1), (0, 2), (1, 3), (2, 3), (1, 2)]:
-    col_e = C_AMBER if (a, b) in [(0, 1), (1, 3)] else C_TEAL
-    lw_e = 1.3 if (a, b) in [(0, 1), (1, 3)] else 0.9
-    ax.plot([dag_pts[a][0], dag_pts[b][0]], [dag_pts[a][1], dag_pts[b][1]], color=col_e, lw=lw_e, zorder=3)
-for idx, (dxp, dyp) in enumerate(dag_pts):
-    ax.add_patch(Circle((dxp, dyp), 0.37, facecolor=C_AMBER if idx in (0, 1, 3) else C_PETROL,
-                        edgecolor="white", lw=0.55, zorder=4))
-ax.text(92.4, 15.5, "Timing DAG", fontsize=F_SMALL, color=C_BLACK, ha="center", va="center", zorder=4)
 
-# FEM2 Bridge (L3: Import, PIP Trees & Residual Repair)
-arrow(87.7, 13.85, 87.7, 12.25, col=C_PETROL, lw=1.2, head=3.8)
-rbox(76.8, 8.2, 21.8, 3.95, fc=C_MIST, ec=C_PETROL, lw=0.85, r=0.45, z=2)
-ax.text(87.7, 10.85, "L3: FEM2 Bridge", fontsize=F_MED, fontweight="bold", color=C_BLACK, ha="center", va="center")
-ax.text(87.7, 9.15, "PIP trees & repair $\\to$ .dcp", fontsize=F_SMALL, color=C_BLACK, ha="center", va="center")
+# =========================================================================
+# STEP 2: Lock-Free Pricing & GPU Pool Commit
+# =========================================================================
+cx = col_xs[1]
+stage_frame(
+    cx, 2, "Parallel Pricing", "GPU Warps + CPU Tail", C_HYB, C_HYB_L,
+    "Read-only A* on frozen $S_v$",
+    "GPU warps + OpenMP tails"
+)
 
-# Bottom AMD Vivado Card (authentic black vector arrow mark)
-arrow(87.7, 8.15, 87.7, 6.65, col=C_PETROL, lw=1.2, head=3.8)
-rbox(76.8, 1.4, 21.8, 5.15, fc="white", ec=C_PETROL, lw=0.95, r=0.5, z=2)
+# GPU Parallel A* box
+rbox(cx + 0.85, 14.9, 11.4, 6.4, fc=C_GPU_L, ec=C_GPU, lw=0.85, r=0.45, z=2)
+ax.text(cx + 6.55, 20.1, "GPU Parallel A*", fontsize=F_SMALL, fontweight="bold", color=C_BLACK, ha="center", va="center", zorder=3)
+lane_cols = [
+    [C_GPU, C_GPU, C_GPU, C_GPU, C_TEAL, C_TEAL],
+    [C_GPU, C_GPU, C_CPU, C_TEAL, C_TEAL, C_CPU_L],
+]
+for r in range(2):
+    for c in range(6):
+        ax.add_patch(Rectangle((cx + 2.35 + c * 1.42, 16.9 + r * 1.15), 1.15, 0.88,
+                               facecolor=lane_cols[r][c], edgecolor="white", lw=0.5, zorder=3))
+ax.text(cx + 6.55, 15.75, "Read-only $S_v, q_{i,v}, \\mu_v$", fontsize=F_SMALL - 0.3, color=C_BLACK, ha="center", va="center", zorder=3)
 
-ax0, ay0, sz = 78.6, 2.38, 3.15
+# CPU Tail box
+rbox(cx + 13.3, 14.9, 5.35, 6.4, fc=C_CPU_L, ec=C_CPU, lw=0.85, r=0.45, z=2)
+ax.text(cx + 15.98, 20.1, "CPU Tail", fontsize=F_SMALL - 0.2, fontweight="bold", color=C_BLACK, ha="center", va="center", zorder=3)
+for i, bh in enumerate([2.5, 1.7, 1.05]):
+    ax.add_patch(Rectangle((cx + 13.95 + i * 1.40, 16.75), 1.05, bh, facecolor=C_CPU, edgecolor="white", lw=0.5, zorder=3))
+ax.text(cx + 15.98, 15.75, "OpenMP", fontsize=F_SMALL - 0.4, color=C_BLACK, ha="center", va="center", zorder=3)
+arrow(cx + 12.3, 18.1, cx + 13.22, 18.1, col=C_MUTED, lw=1.0, head=2.8)
+
+# Bottom pool commit box
+arrow(cx + 6.55, 14.85, cx + 6.55, 13.2, col=C_GPU, lw=1.1, head=3.2)
+arrow(cx + 15.98, 14.85, cx + 15.98, 13.2, col=C_CPU, lw=1.05, head=3.2)
+rbox(cx + 0.9, 8.3, COL_W - 1.8, 4.7, fc="white", ec=C_GPU, lw=0.85, r=0.45, z=2)
+ax.text(cx + COL_W / 2.0, 11.5, "GPU Pool Commit", fontsize=F_SMALL, fontweight="bold", color=C_BLACK, ha="center", va="center", zorder=3)
+ax.text(cx + COL_W / 2.0, 9.55, "Dedup + evict min-$p$", fontsize=F_SMALL - 0.2, color=C_BLACK, ha="center", va="center", zorder=3)
+
+
+# =========================================================================
+# STEP 3: Wave Sweep & Mean-Field Rebuild
+# =========================================================================
+cx = col_xs[2]
+stage_frame(
+    cx, 3, "Wave Sweep", "GPU + CUDA Graph", C_GPU, C_GPU_L,
+    "Waves & $T_c$ break symmetry",
+    "Pairwise $S_{i,v}$ + Graph MF"
+)
+
+# Criticality-Ordered GS Waves
+rbox(cx + 0.9, 14.9, COL_W - 1.8, 6.4, fc="white", ec=C_GRID, lw=0.8, r=0.45, z=2)
+ax.text(cx + COL_W / 2.0, 20.2, "Criticality-Ordered Waves", fontsize=F_SMALL - 0.1, fontweight="bold", color=C_BLACK, ha="center", va="center", zorder=3)
+waves = [
+    (cx + 1.4,  17.95, 5.4, C_GPU,  "W1 crit"),
+    (cx + 7.0,  16.65, 5.4, C_CPU,  "W2 mid"),
+    (cx + 12.6, 15.35, 5.5, C_TEAL, "W3 slack"),
+]
+for wx, wy, ww, wc, wlbl in waves:
+    rbox(wx, wy, ww, 1.50, fc=wc, ec="none", lw=0, r=0.3, z=3)
+    ax.text(wx + ww / 2.0, wy + 0.75, wlbl, fontsize=F_SMALL - 0.6, fontweight="bold", color="white",
+            ha="center", va="center", zorder=4)
+arrow(cx + 6.9, 18.6, cx + 7.75, 18.0, col=C_MUTED, lw=0.9, head=2.6)
+arrow(cx + 12.5, 17.3, cx + 13.35, 16.7, col=C_MUTED, lw=0.9, head=2.6)
+
+# Bottom left: Simplex sharpening | Bottom right: CUDA Graph MF rebuild
+rbox(cx + 0.9, 8.3, 8.9, 5.9, fc=C_SURF, ec=C_LINE, lw=0.75, r=0.45, z=2)
+ax.text(cx + 5.35, 13.15, "Simplex $T_c \\downarrow$", fontsize=F_SMALL - 0.2, fontweight="bold", color=C_BLACK, ha="center", va="center", zorder=3)
+for i, h in enumerate([2.1, 1.55, 1.0]):
+    ax.add_patch(Rectangle((cx + 1.45 + i * 0.90, 9.0), 0.72, h, facecolor=[C_GPU, C_CPU, C_TEAL][i], edgecolor="white", lw=0.45, zorder=3))
+arrow(cx + 4.45, 10.6, cx + 5.85, 10.6, col=C_GPU, lw=1.05, head=3.0)
+for i, h in enumerate([3.0, 0.35, 0.20]):
+    ax.add_patch(Rectangle((cx + 6.20 + i * 0.90, 9.0), 0.72, h, facecolor=[C_GPU, C_CPU, C_TEAL][i], edgecolor="white", lw=0.45, zorder=3))
+
+rbox(cx + 10.3, 8.3, 8.3, 5.9, fc=C_GPU_L, ec=C_GPU, lw=0.85, r=0.45, z=2)
+ax.text(cx + 14.45, 12.8, "CUDA Graph", fontsize=F_SMALL - 0.1, fontweight="bold", color=C_BLACK, ha="center", va="center", zorder=3)
+ax.text(cx + 14.45, 10.9, "Rebuild MF", fontsize=F_SMALL - 0.2, color=C_BLACK, ha="center", va="center", zorder=3)
+ax.text(cx + 14.45, 9.2, "$S_v, q_{i,v}, S_{i,v}$", fontsize=F_SMALL - 0.2, fontweight="bold", color=C_BLACK, ha="center", va="center", zorder=3)
+
+
+# =========================================================================
+# STEP 4: Decode, Dual Ascent & Closed-Loop STA
+# =========================================================================
+cx = col_xs[3]
+stage_frame(
+    cx, 4, "Decode & STA", "GPU Decode + CPU STA", C_HYB, C_HYB_L,
+    "Decode $\\hat{k}_c$; escalate $\\mu_v, \\lambda$",
+    "Refresh STA criticality $\\gamma_c$"
+)
+
+# Top sub-box: GPU Decode & Dual Ascent
+rbox(cx + 0.9, 14.9, COL_W - 1.8, 6.4, fc=C_GPU_L, ec=C_GPU, lw=0.85, r=0.45, z=2)
+ax.text(cx + COL_W / 2.0, 20.1, "Decode & Dual Ascent", fontsize=F_SMALL, fontweight="bold", color=C_BLACK, ha="center", va="center", zorder=3)
+rbox(cx + 1.4, 15.65, 7.5, 3.4, fc="white", ec=C_GPU, lw=0.7, r=0.35, z=3)
+ax.text(cx + 5.15, 17.95, "$\\hat{k}_c = \\arg\\max p$", fontsize=F_SMALL - 0.5, fontweight="bold", color=C_BLACK, ha="center", va="center", zorder=4)
+ax.text(cx + 5.15, 16.45, "Exact $\\mathrm{occ}_v$", fontsize=F_SMALL - 0.4, color=C_BLACK, ha="center", va="center", zorder=4)
+arrow(cx + 9.0, 17.35, cx + 10.55, 17.35, col=C_GPU, lw=1.05, head=2.8)
+rbox(cx + 10.65, 15.65, 7.45, 3.4, fc="white", ec=C_ROSE, lw=0.75, r=0.35, z=3)
+ax.text(cx + 14.38, 17.95, "$\\mu_v \\uparrow,\\; \\lambda \\uparrow$", fontsize=F_SMALL - 0.3, fontweight="bold", color=C_BLACK, ha="center", va="center", zorder=4)
+ax.text(cx + 14.38, 16.45, "AHS ceiling", fontsize=F_SMALL - 0.4, color=C_BLACK, ha="center", va="center", zorder=4)
+
+# Bottom sub-box: CPU Topological STA
+arrow(cx + COL_W / 2.0, 14.8, cx + COL_W / 2.0, 13.35, col=C_CPU, lw=1.1, head=3.2)
+rbox(cx + 0.9, 8.3, COL_W - 1.8, 4.9, fc=C_CPU_L, ec=C_CPU, lw=0.85, r=0.45, z=2)
+ax.text(cx + COL_W / 2.0, 12.25, "CPU Topological STA", fontsize=F_SMALL, fontweight="bold", color=C_BLACK, ha="center", va="center", zorder=3)
+pts4 = [(cx + 2.4, 9.95), (cx + 5.9, 10.75), (cx + 5.9, 9.15), (cx + 9.4, 9.95)]
+for a, b in [(0, 1), (0, 2), (1, 3), (2, 3)]:
+    ax.plot([pts4[a][0], pts4[b][0]], [pts4[a][1], pts4[b][1]],
+            color=C_GPU if (a, b) in [(0, 1), (1, 3)] else C_TEAL, lw=1.35 if (a, b) in [(0, 1), (1, 3)] else 0.9, zorder=3)
+for i, (px4, py4) in enumerate(pts4):
+    ax.add_patch(Circle((px4, py4), 0.36, facecolor=C_GPU if i in (0, 1, 3) else C_CPU, edgecolor="white", lw=0.45, zorder=4))
+ax.text(cx + 14.3, 9.85, "Update $\\gamma_c$\n& CPD", fontsize=F_SMALL - 0.3, fontweight="bold", color=C_BLACK, ha="center", va="center", zorder=3)
+
+
+# =========================================================================
+# STEP 5: Legalization, Push-Aside & Vivado Signoff
+# =========================================================================
+cx = col_xs[4]
+stage_frame(
+    cx, 5, "Legalize & Audit", "CPU L2/L3 → Vivado", C_CPU, C_CPU_L,
+    "L2 polish; Push-Aside ($\\mathrm{ov}{\\leq}16$)",
+    "L3 trees → Vivado audit"
+)
+
+# Top-left: L2 Legalizer
+rbox(cx + 0.9, 14.9, 8.6, 6.4, fc="white", ec=C_GRID, lw=0.8, r=0.45, z=2)
+ax.text(cx + 5.20, 20.2, "L2 Polish", fontsize=F_SMALL - 0.1, fontweight="bold", color=C_BLACK, ha="center", va="center", zorder=3)
+ex_x = np.linspace(cx + 1.55, cx + 8.75, 30)
+ex_y = 16.0 + 2.9 * np.exp(-0.55 * (ex_x - (cx + 1.55)))
+ax.plot([cx + 1.55, cx + 8.85], [16.0, 16.0], color=C_BLACK, lw=0.75, zorder=3)
+ax.fill_between(ex_x, 16.0, ex_y, color=C_GPU_L, alpha=0.85, zorder=2.5)
+ax.plot(ex_x, ex_y, color=C_GPU, lw=1.7, zorder=4)
+ax.scatter([cx + 8.75], [16.0], color=C_GPU, s=20, zorder=5)
+ax.text(cx + 6.9, 17.7, "$\\mathrm{ov}{=}0$", fontsize=F_SMALL - 0.2, fontweight="bold", color=C_BLACK, ha="center", zorder=5)
+
+# Top-right: Push-Aside
+rbox(cx + 10.4, 14.9, 8.2, 6.4, fc="white", ec=C_GRID, lw=0.8, r=0.45, z=2)
+ax.text(cx + 14.5, 20.2, "Push-Aside", fontsize=F_SMALL - 0.1, fontweight="bold", color=C_BLACK, ha="center", va="center", zorder=3)
+ax.plot([cx + 11.2, cx + 17.8], [18.6, 18.6], color=C_GPU, lw=1.9, zorder=4)
+ax.plot([cx + 11.2, cx + 12.5, cx + 12.5, cx + 16.5, cx + 16.5, cx + 17.8],
+        [17.4, 17.4, 16.4, 16.4, 17.4, 17.4], color=C_CPU, lw=1.6, zorder=3)
+ax.text(cx + 14.5, 15.65, "Atomic swap", fontsize=F_SMALL - 0.5, color=C_BLACK, ha="center", va="center", zorder=3)
+arrow(cx + 9.55, 18.1, cx + 10.35, 18.1, col=C_MUTED, lw=0.9, head=2.6)
+
+# Bottom: L3 Cycle-Free Tree + AMD Vivado Audit
+arrow(cx + COL_W / 2.0, 14.8, cx + COL_W / 2.0, 13.35, col=C_CPU, lw=1.1, head=3.2)
+rbox(cx + 0.9, 8.3, COL_W - 1.8, 4.9, fc=C_CPU_L, ec=C_CPU, lw=0.85, r=0.45, z=2)
+
+ax0, ay0, sz = cx + 1.8, 9.25, 3.0
 amd_tr = Polygon([
     [ax0 + 0.00 * sz, ay0 + 1.00 * sz],
     [ax0 + 1.00 * sz, ay0 + 1.00 * sz],
@@ -323,15 +350,11 @@ amd_bl = Polygon([
 ax.add_patch(amd_tr)
 ax.add_patch(amd_bl)
 
-ax.text(83.2, 4.75, "AMD Vivado", fontsize=F_MED, fontweight="bold", color=C_BLACK, ha="left", va="center")
-ax.text(83.2, 3.00, "Route Check & STA", fontsize=F_SMALL, color=C_BLACK, ha="left", va="center")
-
-# Inter-panel pipeline arrows (Panel (b) Push-Aside feeds L3 in Panel (c))
-arrow(32.55, 15.5, 34.05, 15.5, col=C_PETROL, lw=1.7, head=5.0)
-arrow(73.1, 6.7, 76.6, 10.1, col=C_PETROL, lw=1.6, head=4.8)
+ax.text(cx + 5.7, 11.75, "L3 Tree & .dcp", fontsize=F_SMALL, fontweight="bold", color=C_BLACK, ha="left", va="center", zorder=4)
+ax.text(cx + 5.7, 9.75, "Vivado Audit", fontsize=F_SMALL, color=C_BLACK, ha="left", va="center", zorder=4)
 
 out_dir = "/home/byao/Desktop/fem_rev/fem-fpga-router/docs/figures"
 os.makedirs(out_dir, exist_ok=True)
 plt.savefig(f"{out_dir}/architecture_overview.png", dpi=300, bbox_inches="tight", pad_inches=0.04)
 plt.savefig(f"{out_dir}/architecture_overview.pdf", bbox_inches="tight", pad_inches=0.04)
-print("Saved refocused Figure 2 (architecture_overview.png/.pdf) dedicated to Section 3.")
+print("Saved streamlined Figure 2 (architecture_overview.png/.pdf).")
