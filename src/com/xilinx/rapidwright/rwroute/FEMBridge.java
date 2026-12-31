@@ -24,21 +24,29 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.file.Files;
+import java.nio.file.Paths;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import com.xilinx.rapidwright.design.Design;
 import com.xilinx.rapidwright.design.Net;
+import com.xilinx.rapidwright.design.SiteInst;
+import com.xilinx.rapidwright.design.SitePinInst;
 import com.xilinx.rapidwright.device.Device;
 import com.xilinx.rapidwright.device.IntentCode;
 import com.xilinx.rapidwright.device.Node;
+import com.xilinx.rapidwright.device.PIP;
 import com.xilinx.rapidwright.device.Series;
+import com.xilinx.rapidwright.device.SitePin;
 import com.xilinx.rapidwright.device.Tile;
 import com.xilinx.rapidwright.device.TileTypeEnum;
 import com.xilinx.rapidwright.timing.TimingEdge;
@@ -46,6 +54,7 @@ import com.xilinx.rapidwright.timing.TimingGraph;
 import com.xilinx.rapidwright.timing.TimingVertex;
 import com.xilinx.rapidwright.timing.delayestimator.DelayEstimatorBase;
 import com.xilinx.rapidwright.timing.delayestimator.InterconnectInfo;
+import com.xilinx.rapidwright.util.MessageGenerator;
 import com.xilinx.rapidwright.util.Utils;
 import com.xilinx.rapidwright.util.RuntimeTracker;
 
@@ -58,6 +67,8 @@ public class FEMBridge extends RWRoute {
     static double repairPres = 16.0;
     static boolean synthTiming = false;
     static float synthReqPs = 10000.0f;
+    static boolean directImport = false;
+    static boolean forceLegacyImport = false;
 
     public FEMBridge(Design design, RWRouteConfig config) {
         super(design, config);
@@ -520,14 +531,21 @@ public class FEMBridge extends RWRoute {
             for (int i = 0; i < N; i++) wireIdx[i] = readIntLE(in);
         }
 
-        // Read routes.bin
+        // Read routes.bin (supports both legacy RTE1 and v0.20 verified RTE2)
         int C, L;
         int[] routeOff, routeNodes;
         try (DataInputStream in = new DataInputStream(new BufferedInputStream(new FileInputStream(routesPath), 1 << 20))) {
             int magic = readIntLE(in);
-            if (magic != 0x52544531) throw new IOException("Bad routes magic: " + Integer.toHexString(magic));
+            if (magic != 0x52544531 && magic != 0x52544532) {
+                throw new IOException("Bad routes magic: " + Integer.toHexString(magic));
+            }
             C = readIntLE(in);
             L = readIntLE(in);
+            if (magic == 0x52544532) {
+                int vOver = readIntLE(in);
+                int vMdrv = readIntLE(in);
+                System.out.printf("RTE2_META verifyOver=%d verifyMultiDrv=%d%n", vOver, vMdrv);
+            }
             routeOff = new int[C + 1];
             routeNodes = new int[L];
             for (int i = 0; i <= C; i++) routeOff[i] = readIntLE(in);
@@ -595,6 +613,233 @@ public class FEMBridge extends RWRoute {
         }
     }
 
+    @Override
+    public void route() {
+        if (!("import".equals(mode) && directImport)) {
+            super.route();
+            return;
+        }
+        try {
+            routeDirectFast();
+        } catch (IOException e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    /**
+     * Lightweight Direct .dcp Writer (v0.20):
+     * Triggered when C++ Layer-2/3 has already guaranteed 0 cross-net overlaps and cycle-free
+     * unique-driver routing trees (RTE2 verifyOver == 0 && verifyMultiDrv == 0).
+     * Bypasses TimingManager, RouteNodeGraph allocation, RWRoute PathFinder repair, and RouteFixer!
+     */
+    private void routeDirectFast() throws IOException {
+        routerTimer.createRuntimeTracker("Routing", routerTimer.getRootRuntimeTracker()).start();
+        MessageGenerator.printHeader("Route Design (FEMRoute Direct DCP Writer)");
+
+        routerTimer.createRuntimeTracker("route clock", "Routing").start();
+        routeGlobalClkNets();
+        routerTimer.getRuntimeTracker("route clock").stop();
+
+        routerTimer.createRuntimeTracker("route static nets", "Routing").start();
+        routeStaticNets();
+        routerTimer.getRuntimeTracker("route static nets").stop();
+
+        routerTimer.createRuntimeTracker("direct import", "Routing").start();
+        long t0 = System.nanoTime();
+        sortConnections();
+        List<Connection> conns = sortedIndirectConnections;
+
+        // Fast ByteBuffer load of node_map.bin
+        ByteBuffer mapBuf = ByteBuffer.wrap(Files.readAllBytes(Paths.get(nodeMapPath))).order(ByteOrder.LITTLE_ENDIAN);
+        int mapMagic = mapBuf.getInt();
+        if (mapMagic != 0x4D415031) throw new IOException("Bad node_map magic: " + Integer.toHexString(mapMagic));
+        int N = mapBuf.getInt();
+        int[] tileAddr = new int[N];
+        int[] wireIdx = new int[N];
+        for (int i = 0; i < N; i++) tileAddr[i] = mapBuf.getInt();
+        for (int i = 0; i < N; i++) wireIdx[i] = mapBuf.getInt();
+
+        // Fast ByteBuffer load of routes.bin (RTE2 or RTE1)
+        ByteBuffer rteBuf = ByteBuffer.wrap(Files.readAllBytes(Paths.get(routesPath))).order(ByteOrder.LITTLE_ENDIAN);
+        int rMagic = rteBuf.getInt();
+        if (rMagic != 0x52544531 && rMagic != 0x52544532) {
+            throw new IOException("Bad routes magic: " + Integer.toHexString(rMagic));
+        }
+        int C = rteBuf.getInt();
+        int L = rteBuf.getInt();
+        int vOver = 0, vMdrv = 0;
+        if (rMagic == 0x52544532) {
+            vOver = rteBuf.getInt();
+            vMdrv = rteBuf.getInt();
+        }
+        if (C != conns.size()) {
+            throw new IOException("Connection count mismatch: routes=" + C + " design=" + conns.size());
+        }
+        int[] routeOff = new int[C + 1];
+        int[] routeNodes = new int[L];
+        for (int i = 0; i <= C; i++) routeOff[i] = rteBuf.getInt();
+        for (int i = 0; i < L; i++) routeNodes[i] = rteBuf.getInt();
+
+        Device dev = design.getDevice();
+        Node[] idToNode = new Node[N];
+        int imported = 0;
+        for (int i = 0; i < C; i++) {
+            Connection c = conns.get(i);
+            int s = routeOff[i], e = routeOff[i + 1];
+            if (e <= s) continue;
+
+            int len = e - s;
+            List<Node> nodes = new ArrayList<>(len + 4);
+
+            // Resolve sink INT node and append switchbox -> sink pin segment
+            int sinkId = routeNodes[s];
+            Node sinkNode = idToNode[sinkId];
+            if (sinkNode == null) {
+                sinkNode = Node.getNode(dev.getTile(tileAddr[sinkId]), wireIdx[sinkId]);
+                idToNode[sinkId] = sinkNode;
+            }
+            if (sinkNode.equals(c.getSinkRnode())) {
+                List<Node> switchBoxToSink = RouterHelper.findPathBetweenNodes(sinkNode, c.getSink().getConnectedNode());
+                if (switchBoxToSink.size() >= 2) {
+                    nodes.addAll(switchBoxToSink.subList(0, switchBoxToSink.size() - 1));
+                }
+            }
+
+            // Append verified C++ acyclic INT route nodes directly (zero RouteNode object creation!)
+            for (int p = s; p < e; p++) {
+                int nid = routeNodes[p];
+                Node nd = idToNode[nid];
+                if (nd == null) {
+                    nd = Node.getNode(dev.getTile(tileAddr[nid]), wireIdx[nid]);
+                    idToNode[nid] = nd;
+                }
+                nodes.add(nd);
+            }
+
+            // Resolve source INT node (handle alternate source if export swapped a blocked output pin)
+            Node srcIntNode = nodes.get(nodes.size() - 1);
+            if (!srcIntNode.equals(c.getSourceRnode()) && c.getNet().getAlternateSource() != null) {
+                c.setSource(c.getNet().getAlternateSource());
+            }
+            List<Node> sourceToSwitchBox = RouterHelper.findPathBetweenNodes(c.getSource().getConnectedNode(), srcIntNode);
+            if (sourceToSwitchBox.size() >= 2) {
+                nodes.addAll(sourceToSwitchBox.subList(1, sourceToSwitchBox.size()));
+            }
+            c.setNodes(nodes);
+            c.setRouted(true);
+            imported++;
+        }
+        double importSec = (System.nanoTime() - t0) * 1e-9;
+        System.out.printf("GPU_DIRECT_IMPORT imported=%d/%d verifyOver=%d verifyMultiDrv=%d time=%.2fs%n",
+                imported, C, vOver, vMdrv, importSec);
+        routerTimer.getRuntimeTracker("direct import").stop();
+
+        routerTimer.createRuntimeTracker("route direct", "Routing").start();
+        routeDirectConnections();
+        routerTimer.getRuntimeTracker("route direct").stop();
+
+        routerTimer.createRuntimeTracker("finalize routes", "Routing").start();
+        // Safety check: only run RouteFixer on the rare net where a direct connection intersects an indirect branch
+        int fixedMixedNets = 0;
+        Map<Node, Node> prevCheck = new HashMap<>(64);
+        for (Map.Entry<Net, NetWrapper> e : nets.entrySet()) {
+            NetWrapper nw = e.getValue();
+            List<Connection> nConns = nw.getConnections();
+            if (nConns.size() <= 1) continue;
+            prevCheck.clear();
+            boolean hasMultiDrv = false;
+            for (Connection c : nConns) {
+                List<Node> nds = c.getNodes();
+                for (int k = nds.size() - 1; k > 0; k--) {
+                    Node u = nds.get(k), v = nds.get(k - 1);
+                    Node prev = prevCheck.putIfAbsent(v, u);
+                    if (prev != null && !prev.equals(u)) {
+                        hasMultiDrv = true;
+                        break;
+                    }
+                }
+                if (hasMultiDrv) break;
+            }
+            if (hasMultiDrv) {
+                RouteFixer fixer = new RouteFixer(nw, routingGraph);
+                fixer.finalizeRoutesOfConnections();
+                fixedMixedNets++;
+            }
+        }
+        if (fixedMixedNets > 0) {
+            System.out.printf("INFO: Direct-mode safety RouteFixer resolved %d mixed nets%n", fixedMixedNets);
+        }
+
+        // Update routed source / alternate-source pin state identically to RWRoute.postRouteProcess()
+        for (Map.Entry<Net, NetWrapper> e : nets.entrySet()) {
+            Net net = e.getKey();
+            SitePinInst source = net.getSource();
+            SitePinInst altSource = net.getAlternateSource();
+            SiteInst si = source.getSiteInst();
+            boolean altSourcePreviouslyRouted = altSource != null && altSource.isRouted();
+            boolean sourcePreviouslyRouted = source.isRouted();
+            for (SitePinInst spi : Arrays.asList(source, altSource)) {
+                if (spi != null) spi.setRouted(false);
+            }
+            NetWrapper netWrapper = e.getValue();
+            for (Connection connection : netWrapper.getConnections()) {
+                List<Node> nodes = connection.getNodes();
+                if (nodes == null || nodes.isEmpty()) continue;
+                Node sourceNode = nodes.get(nodes.size() - 1);
+                SitePinInst usedSpi = null;
+                for (SitePinInst spi : Arrays.asList(source, altSource)) {
+                    if (spi != null && sourceNode.equals(spi.getConnectedNode())) {
+                        usedSpi = spi;
+                    }
+                }
+                if (usedSpi == null) {
+                    throw new RuntimeException("ERROR: Unknown source node " + sourceNode + " on net " + net.getName());
+                }
+                usedSpi.setRouted(true);
+                if (si.getSitePinInst(usedSpi.getName()) == null) si.addPin(usedSpi);
+                if (source.isRouted() && (altSource == null || altSource.isRouted())) break;
+            }
+            if (altSource != null && altSourcePreviouslyRouted && !altSource.isRouted()) {
+                altSource.getSiteInst().removePin(altSource);
+                net.removePin(altSource, true);
+                if (source.getName().endsWith("MUX")) {
+                    si.routeIntraSiteNet(net, altSource.getBELPin(), altSource.getBELPin());
+                }
+            }
+            if (sourcePreviouslyRouted && !source.isRouted()) {
+                net.removePin(source, true);
+                if (source.getName().endsWith("_O")) {
+                    si.routeIntraSiteNet(net, source.getBELPin(), source.getBELPin());
+                }
+            }
+        }
+
+        // Write physical PIPs directly to each Net
+        setPIPsOfNets();
+        routerTimer.getRuntimeTracker("finalize routes").stop();
+        routerTimer.getRuntimeTracker("Routing").stop();
+
+        if (config.getExportOutOfContext()) {
+            getDesign().setAutoIOBuffers(false);
+            getDesign().setDesignOutOfContext(true);
+        }
+        printRoutingStatistics();
+    }
+
+    static boolean peekRoutesIsDirectLegal(String path) {
+        try (DataInputStream in = new DataInputStream(new BufferedInputStream(new FileInputStream(path), 64))) {
+            int magic = readIntLE(in);
+            if (magic != 0x52544532) return false;
+            readIntLE(in); // C
+            readIntLE(in); // L
+            int verifyOver = readIntLE(in);
+            int verifyMultiDrv = readIntLE(in);
+            return (verifyOver == 0 && verifyMultiDrv == 0);
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
     public static void main(String[] args) {
         if (args.length < 4) {
             System.out.println("USAGE:\n  FEMBridge export <start.dcp> <out_dir> [RWRoute args]\n  FEMBridge import <start.dcp> <node_map.bin> <routes.bin> <routed.dcp> [RWRoute args]");
@@ -624,8 +869,30 @@ public class FEMBridge extends RWRoute {
                 synthTiming = true;
             } else if (args[i].startsWith("--synthReqPs=")) {
                 synthReqPs = Float.parseFloat(args[i].substring(13));
+            } else if (args[i].equals("--legacyImport")) {
+                forceLegacyImport = true;
+            } else if (args[i].equals("--directImport")) {
+                directImport = true;
             } else {
                 rw.add(args[i]);
+            }
+        }
+        if ("import".equals(mode) && !forceLegacyImport) {
+            if (directImport || peekRoutesIsDirectLegal(routesPath)) {
+                directImport = true;
+                // Strip timing-driven arguments so RapidWright skips TimingManager/DSP parsing completely!
+                List<String> filtered = new ArrayList<>();
+                boolean hasNtd = false;
+                for (int i = 0; i < rw.size(); i++) {
+                    String a = rw.get(i);
+                    if (a.equals("--dspTimingDataFolder")) { i++; continue; }
+                    if (a.equals("--timingDriven")) continue;
+                    if (a.equals("--nonTimingDriven")) hasNtd = true;
+                    filtered.add(a);
+                }
+                if (!hasNtd) filtered.add("--nonTimingDriven");
+                rw = filtered;
+                System.out.println("INFO: Auto-enabled FEMRoute v0.20 Direct DCP Writer (RTE2 verified 0-overlap, skipping TimingManager/RWRoute)");
             }
         }
         long t = System.nanoTime();
